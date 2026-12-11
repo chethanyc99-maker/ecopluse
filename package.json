@@ -1,0 +1,12 @@
+{
+  "name": "ecopulse-platform",
+  "version": "1.0.0",
+  "private": true,
+  "description": "EcoPulse - AI-Powered Environmental Risk Intelligence Platform",
+  "scripts": {
+    "install:frontend": "npm --prefix frontend install",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build:frontend": "npm --prefix frontend run build",
+    "preview:frontend": "npm --prefix frontend run preview"
+  }
+}

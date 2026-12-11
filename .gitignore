@@ -1,0 +1,25 @@
+# Dependencies & build artifacts
+node_modules/
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+
+# Environment & local state
+.env
+.env.local
+.env.*.local
+backend/.env
+backend/.env.local
+frontend/.env
+frontend/.env.local
+*.db
+*.db-wal
+*.db-shm
+backend/uploads/*
+!backend/uploads/.gitkeep
+backend/models_artifacts/*
+!backend/models_artifacts/.gitkeep
