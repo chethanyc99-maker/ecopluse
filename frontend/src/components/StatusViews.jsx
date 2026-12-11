@@ -12,7 +12,7 @@ export function SectionCard({
 }) {
   return (
     <section
-      className={`rounded-2xl border border-emerald-400/15 bg-forest-900/80 backdrop-blur-xl p-5 sm:p-6 shadow-glass transition-all duration-200 ${className}`}
+      className={`min-w-0 rounded-2xl border border-emerald-400/15 bg-forest-900/80 backdrop-blur-xl p-5 sm:p-6 shadow-glass transition-all duration-200 ${className}`}
     >
       {(title || action) && (
         <div className="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-emerald-500/10 pb-3.5">

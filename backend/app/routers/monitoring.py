@@ -94,7 +94,7 @@ def _time_window_cutoff(time_window: str) -> Optional[datetime]:
     return None
 
 
-@router.get("/health", response_model=HealthResponse, dependencies=[Depends(enforce_read_rate_limit)])
+@router.get("/health", response_model=HealthResponse)
 def get_health(db: Session = Depends(get_db)) -> HealthResponse:
     """System health, SQLite status, AI/ML readiness, and external API configuration state."""
     settings = get_settings()
@@ -147,10 +147,10 @@ def get_health(db: Session = Depends(get_db)) -> HealthResponse:
                 "status": "key_present" if settings.data_gov_in_api_key else "unconfigured",
             },
             "nasa_firms": {
-                "configured": bool(settings.nasa_firms_map_key),
+                "configured": is_nasa_firms_configured(),
                 "requires_key": True,
                 "source": settings.nasa_firms_source,
-                "status": "key_present" if settings.nasa_firms_map_key else "unconfigured",
+                "status": "key_present" if is_nasa_firms_configured() else "unconfigured",
             },
         },
         timestamp=utc_now(),
@@ -380,72 +380,119 @@ async def get_dashboard(
         auto_alert=True,
     )
 
-    # Observed 24h trend series
+    # Observed 24h trend series (falls back to weather timeline if AQ feed alone failed)
     aq_hist = aq_obj.get("hourly_history") or []
     w_hist = w_obj.get("hourly_history") or []
     w_by_ts = {item["timestamp"]: item for item in w_hist}
     trends: List[Dict[str, Any]] = []
-    for item in aq_hist[-24:]:
-        ts = item.get("timestamp")
-        w_item = w_by_ts.get(ts, {})
-        trends.append(
-            {
-                "timestamp": ts,
-                "aqi": item.get("us_aqi"),
-                "pm25": item.get("pm25"),
-                "pm10": item.get("pm10"),
-                "no2": item.get("no2"),
-                "o3": item.get("o3"),
-                "temperature_c": w_item.get("temperature_c"),
-                "humidity_pct": w_item.get("humidity_pct"),
-                "wind_speed_kmh": w_item.get("wind_speed_kmh"),
-                "precipitation_mm": w_item.get("precipitation_mm"),
-                "observation_type": item.get("observation_type", "modeled_analysis"),
-            }
-        )
+    if aq_hist:
+        for item in aq_hist[-24:]:
+            ts = item.get("timestamp")
+            w_item = w_by_ts.get(ts, {})
+            trends.append(
+                {
+                    "timestamp": ts,
+                    "aqi": item.get("us_aqi"),
+                    "pm25": item.get("pm25"),
+                    "pm10": item.get("pm10"),
+                    "no2": item.get("no2"),
+                    "o3": item.get("o3"),
+                    "temperature_c": w_item.get("temperature_c"),
+                    "humidity_pct": w_item.get("humidity_pct"),
+                    "wind_speed_kmh": w_item.get("wind_speed_kmh"),
+                    "precipitation_mm": w_item.get("precipitation_mm"),
+                    "observation_type": item.get("observation_type", "modeled_analysis"),
+                }
+            )
+    else:
+        for w_item in w_hist[-24:]:
+            trends.append(
+                {
+                    "timestamp": w_item.get("timestamp"),
+                    "aqi": None,
+                    "pm25": None,
+                    "pm10": None,
+                    "no2": None,
+                    "o3": None,
+                    "temperature_c": w_item.get("temperature_c"),
+                    "humidity_pct": w_item.get("humidity_pct"),
+                    "wind_speed_kmh": w_item.get("wind_speed_kmh"),
+                    "precipitation_mm": w_item.get("precipitation_mm"),
+                    "observation_type": w_item.get("observation_type", "modeled_analysis"),
+                }
+            )
 
     # Forecast vs Observed Comparison Timeline (last 12 observed hours + next 12 forecast hours)
     aq_fcst = aq_obj.get("hourly_forecast") or []
     w_fcst = w_obj.get("hourly_forecast") or []
     w_fcst_by_ts = {item["timestamp"]: item for item in w_fcst}
     forecast_vs_observed: List[Dict[str, Any]] = []
-    for item in aq_hist[-12:]:
-        ts = item.get("timestamp")
-        w_item = w_by_ts.get(ts, {})
-        forecast_vs_observed.append(
-            {
-                "timestamp": ts,
-                "observed_aqi": item.get("us_aqi"),
-                "forecast_aqi": None,
-                "observed_pm25": item.get("pm25"),
-                "forecast_pm25": None,
-                "observed_temp_c": w_item.get("temperature_c"),
-                "forecast_temp_c": None,
-                "segment": "observed",
-            }
-        )
-    if aq_hist and aq_fcst:
-        # Bridge line cleanly at the boundary timestamp
-        last_obs = aq_hist[-1]
-        last_w = w_by_ts.get(last_obs.get("timestamp"), {})
-        forecast_vs_observed[-1]["forecast_aqi"] = last_obs.get("us_aqi")
-        forecast_vs_observed[-1]["forecast_pm25"] = last_obs.get("pm25")
-        forecast_vs_observed[-1]["forecast_temp_c"] = last_w.get("temperature_c")
-    for item in aq_fcst[:12]:
-        ts = item.get("timestamp")
-        w_item = w_fcst_by_ts.get(ts, {})
-        forecast_vs_observed.append(
-            {
-                "timestamp": ts,
-                "observed_aqi": None,
-                "forecast_aqi": item.get("us_aqi"),
-                "observed_pm25": None,
-                "forecast_pm25": item.get("pm25"),
-                "observed_temp_c": None,
-                "forecast_temp_c": w_item.get("temperature_c"),
-                "segment": "forecast",
-            }
-        )
+    if aq_hist or aq_fcst:
+        for item in aq_hist[-12:]:
+            ts = item.get("timestamp")
+            w_item = w_by_ts.get(ts, {})
+            forecast_vs_observed.append(
+                {
+                    "timestamp": ts,
+                    "observed_aqi": item.get("us_aqi"),
+                    "forecast_aqi": None,
+                    "observed_pm25": item.get("pm25"),
+                    "forecast_pm25": None,
+                    "observed_temp_c": w_item.get("temperature_c"),
+                    "forecast_temp_c": None,
+                    "segment": "observed",
+                }
+            )
+        if aq_hist and aq_fcst:
+            last_obs = aq_hist[-1]
+            last_w = w_by_ts.get(last_obs.get("timestamp"), {})
+            forecast_vs_observed[-1]["forecast_aqi"] = last_obs.get("us_aqi")
+            forecast_vs_observed[-1]["forecast_pm25"] = last_obs.get("pm25")
+            forecast_vs_observed[-1]["forecast_temp_c"] = last_w.get("temperature_c")
+        for item in aq_fcst[:12]:
+            ts = item.get("timestamp")
+            w_item = w_fcst_by_ts.get(ts, {})
+            forecast_vs_observed.append(
+                {
+                    "timestamp": ts,
+                    "observed_aqi": None,
+                    "forecast_aqi": item.get("us_aqi"),
+                    "observed_pm25": None,
+                    "forecast_pm25": item.get("pm25"),
+                    "observed_temp_c": None,
+                    "forecast_temp_c": w_item.get("temperature_c"),
+                    "segment": "forecast",
+                }
+            )
+    elif w_hist or w_fcst:
+        for w_item in w_hist[-12:]:
+            forecast_vs_observed.append(
+                {
+                    "timestamp": w_item.get("timestamp"),
+                    "observed_aqi": None,
+                    "forecast_aqi": None,
+                    "observed_pm25": None,
+                    "forecast_pm25": None,
+                    "observed_temp_c": w_item.get("temperature_c"),
+                    "forecast_temp_c": None,
+                    "segment": "observed",
+                }
+            )
+        if w_hist and w_fcst:
+            forecast_vs_observed[-1]["forecast_temp_c"] = w_hist[-1].get("temperature_c")
+        for w_item in w_fcst[:12]:
+            forecast_vs_observed.append(
+                {
+                    "timestamp": w_item.get("timestamp"),
+                    "observed_aqi": None,
+                    "forecast_aqi": None,
+                    "observed_pm25": None,
+                    "forecast_pm25": None,
+                    "observed_temp_c": None,
+                    "forecast_temp_c": w_item.get("temperature_c"),
+                    "segment": "forecast",
+                }
+            )
 
     # Active alerts & recent hazard reports isolated cleanly by live vs demo
     alert_query = db.query(EnvironmentalAlert).filter(

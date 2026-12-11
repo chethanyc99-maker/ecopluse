@@ -42,6 +42,7 @@ export default function App() {
     };
   });
   const toastTimerRef = useRef(null);
+  const forceNextDashRef = useRef(false);
 
   const updatePreferences = useCallback((patch) => {
     setPreferences((prev) => {
@@ -79,8 +80,8 @@ export default function App() {
   }, []);
 
   const loadDashboard = useCallback(
-    async (forceRefresh = false) => {
-      setLoadingDash(true);
+    async (forceRefresh = false, silent = false) => {
+      if (!silent) setLoadingDash(true);
       setDashError(null);
       try {
         const res = await api.getDashboard({
@@ -95,7 +96,7 @@ export default function App() {
       } catch (err) {
         setDashError(err.message);
       } finally {
-        setLoadingDash(false);
+        if (!silent) setLoadingDash(false);
       }
     },
     [location.latitude, location.longitude, location.name, mode, scenario]
@@ -106,7 +107,15 @@ export default function App() {
   }, [loadHealthAndScenarios]);
 
   useEffect(() => {
-    loadDashboard(false);
+    if (dashboard && (!apiHealth || scenarios.length === 0)) {
+      loadHealthAndScenarios();
+    }
+  }, [dashboard, apiHealth, scenarios.length, loadHealthAndScenarios]);
+
+  useEffect(() => {
+    const force = forceNextDashRef.current;
+    forceNextDashRef.current = false;
+    loadDashboard(force);
   }, [loadDashboard, refreshKey]);
 
   const handleChangeMode = async (nextMode) => {
@@ -164,14 +173,34 @@ export default function App() {
               ...prev,
               risk_assessment: res,
               recommendations: res.recommendations || prev.recommendations,
+              active_alerts: res.generated_alert
+                ? [
+                    res.generated_alert,
+                    ...(prev.active_alerts || []).filter(
+                      (a) => a.id !== res.generated_alert.id
+                    ),
+                  ]
+                : prev.active_alerts,
+              risk_history: [
+                ...(prev.risk_history || []).slice(-23),
+                {
+                  id: res.id || Date.now(),
+                  assessed_at: res.assessed_at,
+                  risk_score: res.risk_score,
+                  risk_category: res.risk_category,
+                  anomaly_detected: res.anomaly_detected,
+                  location_name: res.location_name,
+                  domain_scores: res.domain_assessments,
+                },
+              ],
             }
           : prev
       );
-      setRefreshKey((k) => k + 1);
+      loadHealthAndScenarios();
       notify(
         res.generated_alert
           ? "AI scan detected elevated risk and generated an Early Warning Alert!"
-          : `AI risk scan completed: ${res.risk_category} (${res.risk_score}/100).`
+          : `AI risk scan completed: ${res.risk_category} (${res.risk_score ?? "—"}/100).`
       );
     } catch (err) {
       notify(err.message, "error");
@@ -182,7 +211,7 @@ export default function App() {
 
   const handleGlobalRefresh = () => {
     loadHealthAndScenarios();
-    loadDashboard(true);
+    forceNextDashRef.current = true;
     setRefreshKey((k) => k + 1);
   };
 
@@ -213,8 +242,10 @@ export default function App() {
           dashboard={dashboard}
           loading={loadingDash}
           error={dashError}
+          mode={mode}
           onRetry={() => loadDashboard(true)}
           onNavigate={setActiveTab}
+          onSwitchToDemo={() => handleChangeMode("demo")}
           onRunAiScan={handleRunAiScan}
           scanningAi={scanningAi}
         />

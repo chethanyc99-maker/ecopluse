@@ -228,9 +228,9 @@ class RecommendationOut(BaseModel):
 
 
 class AnalyzeRiskRequest(BaseModel):
-    location_name: str = Field(default="New Delhi", min_length=2, max_length=160)
-    latitude: float = Field(default=28.6139, ge=-90.0, le=90.0)
-    longitude: float = Field(default=77.2090, ge=-180.0, le=180.0)
+    location_name: str = Field(default="Bengaluru", min_length=2, max_length=160)
+    latitude: float = Field(default=12.9716, ge=-90.0, le=90.0)
+    longitude: float = Field(default=77.5946, ge=-180.0, le=180.0)
     aqi: Optional[float] = Field(default=None, ge=0.0, le=1000.0)
     pm25: Optional[float] = Field(default=None, ge=0.0, le=2000.0)
     pm10: Optional[float] = Field(default=None, ge=0.0, le=3000.0)
