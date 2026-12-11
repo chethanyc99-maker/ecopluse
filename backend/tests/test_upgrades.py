@@ -720,3 +720,22 @@ def test_render_database_and_cors_configuration(monkeypatch: pytest.MonkeyPatch)
     assert "https://ecopulse-web.onrender.com" in render_cfg.cors_origins_list
     assert "https://ecopulse-api.onrender.com" in render_cfg.cors_origins_list
     assert render_cfg.resolved_cors_origin_regex == r"^https://[a-zA-Z0-9-]+\.onrender\.com$"
+
+
+def test_demo_scenario_switch_serializes_generated_alert_cleanly() -> None:
+    reset_test_state()
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/demo/scenario",
+            json={
+                "scenario": "pollution_spike",
+                "location_name": "Bengaluru",
+                "latitude": 12.9716,
+                "longitude": 77.5946,
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["active_scenario"] == "pollution_spike"
+        gen_alert = body["risk_assessment"].get("generated_alert")
+        assert gen_alert is None or isinstance(gen_alert, dict)

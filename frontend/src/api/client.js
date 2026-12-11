@@ -50,8 +50,12 @@ function extractCleanError(data, statusCode) {
 async function request(path, options = {}) {
   const isFormData = options.body instanceof FormData;
   const method = String(options.method || "GET").toUpperCase();
-  const isIdempotentGet = method === "GET" || method === "HEAD";
-  const maxAttempts = isIdempotentGet ? 3 : 1;
+  const safeRetryPaths = ["/demo/scenario", "/analyze-risk", "/assistant/ask", "/aqi/cpcb"];
+  const canRetry =
+    method === "GET" ||
+    method === "HEAD" ||
+    safeRetryPaths.some((p) => path.startsWith(p));
+  const maxAttempts = canRetry ? 3 : 1;
 
   const headers = isFormData
     ? { ...(options.headers || {}) }
@@ -75,22 +79,32 @@ async function request(path, options = {}) {
         : await res.text();
 
       if (!res.ok) {
-        if (isIdempotentGet && [502, 503, 504].includes(res.status) && attempt < maxAttempts - 1) {
+        if (canRetry && [502, 503, 504].includes(res.status) && attempt < maxAttempts - 1) {
           await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
           continue;
         }
         throw new Error(extractCleanError(data, res.status));
+      }
+      if (!contentType.includes("application/json") && /<!doctype html|<html/i.test(String(data || ""))) {
+        throw new Error(
+          `Frontend reached an HTML page instead of JSON at ${API_BASE}${path}. Check VITE_API_BASE_URL in Render Environment and redeploy ecopulse-web.`
+        );
       }
       return data;
     } catch (err) {
       if (timeoutId) clearTimeout(timeoutId);
       const isTransient =
         err?.name === "AbortError" || err instanceof TypeError;
-      lastError =
-        err?.name === "AbortError"
-          ? new Error("Request timed out while waiting for the backend (cold start or slow upstream API).")
-          : err;
-      if (isIdempotentGet && isTransient && attempt < maxAttempts - 1) {
+      if (err?.name === "AbortError") {
+        lastError = new Error("Request timed out while waiting for the backend (cold start or slow upstream API).");
+      } else if (err instanceof TypeError) {
+        lastError = new Error(
+          `Unable to reach API at ${API_BASE}. Wait ~30s if Render backend is waking up, or verify VITE_API_BASE_URL.`
+        );
+      } else {
+        lastError = err;
+      }
+      if (canRetry && isTransient && attempt < maxAttempts - 1) {
         await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
         continue;
       }

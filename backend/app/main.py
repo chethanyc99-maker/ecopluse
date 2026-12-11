@@ -2,6 +2,7 @@
 
 from contextlib import asynccontextmanager
 from pathlib import Path
+import re
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -55,19 +56,43 @@ app.add_middleware(
 )
 
 
+def _with_cors_headers(request: Request, response: JSONResponse) -> JSONResponse:
+    """Attach CORS headers to error responses so browsers see real errors instead of Failed to fetch."""
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    if not origin:
+        return response
+    allowed = origin in settings.cors_origins_list
+    if not allowed and settings.resolved_cors_origin_regex:
+        try:
+            allowed = bool(re.match(settings.resolved_cors_origin_regex, origin))
+        except re.error:
+            allowed = False
+    if allowed:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        response.headers["Vary"] = "Origin"
+    return response
+
+
 @app.exception_handler(SQLAlchemyError)
-async def sqlalchemy_exception_handler(_request: Request, _exc: SQLAlchemyError) -> JSONResponse:
-    return JSONResponse(
-        status_code=500,
-        content={"detail": "A database error occurred while processing the request."},
+async def sqlalchemy_exception_handler(request: Request, _exc: SQLAlchemyError) -> JSONResponse:
+    return _with_cors_headers(
+        request,
+        JSONResponse(
+            status_code=500,
+            content={"detail": "A database error occurred while processing the request."},
+        ),
     )
 
 
 @app.exception_handler(Exception)
-async def unhandled_exception_handler(_request: Request, _exc: Exception) -> JSONResponse:
-    return JSONResponse(
-        status_code=500,
-        content={"detail": "An unexpected internal server error occurred."},
+async def unhandled_exception_handler(request: Request, _exc: Exception) -> JSONResponse:
+    return _with_cors_headers(
+        request,
+        JSONResponse(
+            status_code=500,
+            content={"detail": "An unexpected internal server error occurred."},
+        ),
     )
 
 

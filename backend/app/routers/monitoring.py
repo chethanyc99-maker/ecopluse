@@ -21,6 +21,7 @@ from ..models import (
     RiskAssessment,
 )
 from ..schemas import (
+    AlertOut,
     CPCBComputeRequest,
     DemoScenarioSwitchRequest,
     HealthResponse,
@@ -55,6 +56,17 @@ def _risk_color(level: str) -> str:
     if lvl == "MODERATE":
         return "yellow"
     return "green"
+
+
+def _serialize_risk_payload(risk: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Convert any ORM EnvironmentalAlert inside risk_assessment into JSON-safe dict."""
+    if not isinstance(risk, dict):
+        return risk
+    out = dict(risk)
+    gen_alert = out.get("generated_alert")
+    if gen_alert is not None and not isinstance(gen_alert, dict):
+        out["generated_alert"] = AlertOut.model_validate(gen_alert).model_dump(mode="json")
+    return out
 
 
 def _aqi_risk_level(aqi: Optional[float], pm25: Optional[float], temp: Optional[float]) -> str:
@@ -625,7 +637,7 @@ async def get_dashboard(
         "stations": stations_summary,
         "firms_fires": firms_obj.get("fires") or [],
         "daily_forecast": w_obj.get("daily_forecast") or [],
-        "risk_assessment": risk_assessment,
+        "risk_assessment": _serialize_risk_payload(risk_assessment),
         "risk_history": risk_history,
         "recent_anomalies": [
             {
@@ -1209,7 +1221,7 @@ def switch_demo_scenario(
         "active_scenario": payload.scenario,
         "scenario_info": synced["scenario"],
         "is_simulated": True,
-        "risk_assessment": risk,
+        "risk_assessment": _serialize_risk_payload(risk),
     }
 
 
