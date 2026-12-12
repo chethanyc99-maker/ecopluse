@@ -57,7 +57,16 @@ class Settings(BaseSettings):
 
     # NASA FIRMS Active Fire API (optional)
     nasa_firms_map_key: str = ""
-    nasa_firms_source: str = "VIIRS_SNPP_NRT"
+    nasa_firms_source: str = "VIIRS_NOAA20_NRT"
+    nasa_firms_default_bbox: str = "77.4,12.8,77.8,13.2"
+    nasa_firms_default_days: int = 2
+    firms_cache_ttl_seconds: int = 180
+
+    # Configurable Forward & Reverse Geocoding Provider
+    geocoding_provider: str = "nominatim"
+    nominatim_base_url: str = "https://nominatim.openstreetmap.org"
+    geocoding_user_agent: str = "EcoPulse-Environmental-Monitor/1.0"
+    geocoding_cache_ttl_seconds: int = 1800
 
     stale_data_threshold_minutes: int = 180
 
@@ -80,13 +89,48 @@ class Settings(BaseSettings):
     external_cache_ttl_seconds: int = 120
 
     # Configurable Early-Warning & Alert Thresholds
+    aqi_moderate_threshold: float = 101.0
     aqi_alert_threshold: float = 150.0
+    pm25_moderate_threshold: float = 35.5
     pm25_alert_threshold: float = 60.0
+    pm10_moderate_threshold: float = 100.0
     pm10_alert_threshold: float = 150.0
+    no2_alert_threshold: float = 200.0
+    so2_alert_threshold: float = 80.0
+    o3_alert_threshold: float = 100.0
+    aqi_spike_delta_threshold: float = 35.0
+    pm25_spike_delta_threshold: float = 18.0
+    heat_moderate_threshold_c: float = 35.0
     heat_alert_threshold_c: float = 40.0
     rain_flood_threshold_mm: float = 50.0
+    predictive_risk_alert_threshold: float = 61.0
+    predictive_risk_delta_threshold: float = 18.0
     alert_cooldown_minutes: int = 60
     alert_expiry_hours: int = 12
+    monitoring_enabled: bool = True
+    monitoring_interval_seconds: int = 300
+
+    # Optional Email Notification Delivery (disabled safely unless SMTP_HOST is configured)
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from_email: str = ""
+    smtp_to_email: str = ""
+
+    # Web Push / VAPID Authentication (never expose VAPID_PRIVATE_KEY or PUSH_ADMIN_TOKEN)
+    vapid_public_key: str = ""
+    vapid_private_key: str = ""
+    vapid_subject: str = "mailto:alerts@ecopulse.local"
+    push_admin_token: str = ""
+
+    # Optional Travel Routing API (Google Routes v2; falls back to open OSM OSRM when omitted)
+    google_routes_api_key: str = ""
+    google_routes_url: str = "https://routes.googleapis.com/directions/v2:computeRoutes"
+    osrm_base_url: str = "https://router.project-osrm.org"
+    osrm_foot_base_url: str = "https://routing.openstreetmap.de/routed-foot"
+    osrm_bike_base_url: str = "https://routing.openstreetmap.de/routed-bike"
+    travel_cache_ttl_seconds: int = 180
 
     # Optional AI Assistant LLM Credentials (never exposed to frontend; rule-based fallback works without keys)
     gemini_api_key: str = ""
@@ -96,13 +140,33 @@ class Settings(BaseSettings):
         "openaq_api_key",
         "data_gov_in_api_key",
         "nasa_firms_map_key",
+        "google_routes_api_key",
         "gemini_api_key",
         "openai_api_key",
+        "smtp_host",
+        "smtp_username",
+        "smtp_password",
+        "smtp_from_email",
+        "smtp_to_email",
+        "vapid_public_key",
+        "vapid_private_key",
+        "vapid_subject",
+        "push_admin_token",
         mode="before",
     )
     @classmethod
     def strip_openaq_key(cls, value: object) -> str:
         return str(value).strip() if value is not None else ""
+
+    @property
+    def vapid_configured(self) -> bool:
+        return bool(
+            self.vapid_public_key
+            and self.vapid_private_key
+            and self.vapid_subject
+            and "your_" not in self.vapid_public_key.lower()
+            and "your_" not in self.vapid_private_key.lower()
+        )
 
     @property
     def sqlalchemy_database_url(self) -> str:

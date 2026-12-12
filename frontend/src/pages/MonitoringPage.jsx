@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -9,9 +9,11 @@ import {
   MapPin,
   Radio,
   RefreshCw,
+  ShieldCheck,
   Thermometer,
 } from "lucide-react";
 import { api } from "../api/client";
+import LiquidSwitch from "../components/LiquidSwitch";
 import {
   EmptyState,
   ErrorState,
@@ -35,59 +37,137 @@ export default function MonitoringPage({ location, mode, scenario, refreshKey })
   const [firmsLoading, setFirmsLoading] = useState(false);
   const [firmsError, setFirmsError] = useState(null);
   const [firmsDays, setFirmsDays] = useState(2);
+  const [firmsSource, setFirmsSource] = useState("VIIRS_NOAA20_NRT");
+  const [firmsExpandedRadius, setFirmsExpandedRadius] = useState(false);
+  const [firmsKeyStatus, setFirmsKeyStatus] = useState(null);
+  const [firmsStatusLoading, setFirmsStatusLoading] = useState(false);
+
+  const telAbortRef = useRef(null);
+  const firmsAbortRef = useRef(null);
+
+  const activeRadiusKm = Number(location.radiusKm || 10);
+
+  const refreshFirmsFeed = useCallback(
+    async (
+      days = firmsDays,
+      forceRefresh = true,
+      source = firmsSource,
+      expanded = firmsExpandedRadius
+    ) => {
+      if (firmsAbortRef.current) firmsAbortRef.current.abort();
+      const controller = new AbortController();
+      firmsAbortRef.current = controller;
+      setFirmsLoading(true);
+      setFirmsError(null);
+      try {
+        const res = await api.getFirmsDetections(
+          {
+            latitude: location.latitude,
+            longitude: location.longitude,
+            radius_km: expanded ? 50 : activeRadiusKm,
+            location: location.displayName || location.name,
+            source,
+            days,
+            refresh: forceRefresh,
+            mode,
+            scenario: mode === "demo" ? scenario : undefined,
+          },
+          { signal: controller.signal }
+        );
+        if (controller.signal.aborted) return;
+        setFirmsOverride(res);
+      } catch (err) {
+        if (err?.name === "AbortError" || controller.signal.aborted) return;
+        setFirmsError(err.message);
+      } finally {
+        if (!controller.signal.aborted) setFirmsLoading(false);
+      }
+    },
+    [
+      activeRadiusKm,
+      location.latitude,
+      location.longitude,
+      location.displayName,
+      location.name,
+      mode,
+      scenario,
+      firmsDays,
+      firmsSource,
+      firmsExpandedRadius,
+    ]
+  );
+
+  const verifyFirmsKey = useCallback(async () => {
+    setFirmsStatusLoading(true);
+    try {
+      const res = await api.getFirmsKeyStatus();
+      setFirmsKeyStatus(res);
+    } catch (err) {
+      setFirmsKeyStatus({
+        status: "unavailable",
+        valid: false,
+        message: err.message || "Failed to check NASA FIRMS MAP_KEY status.",
+      });
+    } finally {
+      setFirmsStatusLoading(false);
+    }
+  }, []);
 
   const loadTelemetry = useCallback(
     async (forceRefresh = false) => {
+      if (telAbortRef.current) telAbortRef.current.abort();
+      const controller = new AbortController();
+      telAbortRef.current = controller;
       setLoading(true);
       setError(null);
       setFirmsError(null);
       try {
-        const res = await api.getEnvironmentalData({
-          lat: location.latitude,
-          lon: location.longitude,
-          location: location.name,
-          mode,
-          scenario: mode === "demo" ? scenario : undefined,
-          refresh: forceRefresh,
-        });
+        const res = await api.getEnvironmentalData(
+          {
+            lat: location.latitude,
+            lon: location.longitude,
+            radius_km: activeRadiusKm,
+            location: location.displayName || location.name,
+            mode,
+            scenario: mode === "demo" ? scenario : undefined,
+            refresh: forceRefresh,
+          },
+          { signal: controller.signal }
+        );
+        if (controller.signal.aborted) return;
         setData(res);
-        setFirmsOverride(null);
         setSecondsLeft(60);
       } catch (err) {
+        if (err?.name === "AbortError" || controller.signal.aborted) return;
         setError(err.message);
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     },
-    [location.latitude, location.longitude, location.name, mode, scenario]
-  );
-
-  const refreshFirmsFeed = useCallback(
-    async (days = firmsDays) => {
-      setFirmsLoading(true);
-      setFirmsError(null);
-      try {
-        const res = await api.getFirmsFires({
-          lat: location.latitude,
-          lon: location.longitude,
-          location: location.name,
-          day_range: days,
-          mode,
-          scenario: mode === "demo" ? scenario : undefined,
-        });
-        setFirmsOverride(res);
-      } catch (err) {
-        setFirmsError(err.message);
-      } finally {
-        setFirmsLoading(false);
-      }
-    },
-    [location.latitude, location.longitude, location.name, mode, scenario, firmsDays]
+    [
+      activeRadiusKm,
+      location.latitude,
+      location.longitude,
+      location.displayName,
+      location.name,
+      mode,
+      scenario,
+    ]
   );
 
   useEffect(() => {
     loadTelemetry(false);
+    return () => {
+      telAbortRef.current?.abort();
+    };
   }, [loadTelemetry, refreshKey]);
+
+  useEffect(() => {
+    refreshFirmsFeed(firmsDays, false);
+    return () => {
+      firmsAbortRef.current?.abort();
+    };
+  }, [refreshFirmsFeed, firmsDays, refreshKey]);
 
   useEffect(() => {
     if (!autoRefresh) return undefined;
@@ -128,7 +208,7 @@ export default function MonitoringPage({ location, mode, scenario, refreshKey })
   const cpcbStations = cpcb.stations || [];
   const allStations = [...cpcbStations, ...openaqStations];
   const activeFirms = firmsOverride || firms;
-  const fires = activeFirms.fires || [];
+  const fires = activeFirms.detections || activeFirms.fires || [];
   const firmsBbox = activeFirms.bbox;
   const cpcbDesc = getCpcbDescriptor(cpcbNaqi?.official_aqi ?? cpcbNaqi?.preliminary_sub_index_estimate);
   const obsBadge = formatObservationType(
@@ -171,18 +251,17 @@ export default function MonitoringPage({ location, mode, scenario, refreshKey })
         subtitle={`Station target: ${data.location_name} (${data.latitude}, ${data.longitude}) • Real-time observations never substituted with simulated data`}
         action={
           <div className="flex flex-wrap items-center gap-2.5">
-            <label className="inline-flex items-center gap-2 rounded-xl border border-emerald-400/25 bg-forest-950/90 px-3 py-1.5 text-xs text-emerald-100 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={autoRefresh}
-                onChange={(e) => setAutoRefresh(e.target.checked)}
-                className="accent-emerald-500"
-              />
+            <div className="liquid-glass-subcard inline-flex items-center gap-2.5 rounded-full px-3.5 py-1.5 text-xs text-emerald-100">
               <span>Auto-poll</span>
-              <span className="font-mono text-cyan-300">
+              <span className="font-mono text-cyan-300 w-7 text-center">
                 {autoRefresh ? `${secondsLeft}s` : "Off"}
               </span>
-            </label>
+              <LiquidSwitch
+                ariaLabel="Toggle automatic telemetry polling"
+                checked={autoRefresh}
+                onChange={setAutoRefresh}
+              />
+            </div>
             <button
               type="button"
               onClick={() => loadTelemetry(true)}
@@ -629,39 +708,78 @@ export default function MonitoringPage({ location, mode, scenario, refreshKey })
 
       {/* NASA FIRMS Satellite Thermal Detections */}
       <SectionCard
-        title="NASA FIRMS Thermal & Active Fire Detections"
+        title="NASA FIRMS Thermal Anomaly Detections"
         icon={Flame}
-        subtitle={`Satellite infrared detections (${activeFirms.source || "VIIRS_SNPP_NRT"}) for ${location.name} bounding box • Hotspots do not confirm waste burning`}
+        subtitle={`Satellite infrared observations (${activeFirms.source || "VIIRS_NOAA20_NRT"}) for ${location.name} bounding box • NASA satellite thermal anomaly observations, not confirmed fires`}
         action={
           <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="FIRMS satellite source"
+              value={firmsSource}
+              onChange={(e) => {
+                const nextSrc = e.target.value;
+                setFirmsSource(nextSrc);
+                refreshFirmsFeed(firmsDays, true, nextSrc, firmsExpandedRadius);
+              }}
+              className="rounded-xl border border-emerald-400/25 bg-forest-950/90 px-2.5 py-1.5 text-xs text-emerald-100 focus:outline-none focus:border-emerald-400"
+            >
+              <option value="VIIRS_NOAA20_NRT">VIIRS_NOAA20_NRT</option>
+              <option value="VIIRS_NOAA21_NRT">VIIRS_NOAA21_NRT</option>
+              <option value="VIIRS_SNPP_NRT">VIIRS_SNPP_NRT</option>
+              <option value="MODIS_NRT">MODIS_NRT</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => {
+                const nextExp = !firmsExpandedRadius;
+                setFirmsExpandedRadius(nextExp);
+                refreshFirmsFeed(firmsDays, true, firmsSource, nextExp);
+              }}
+              className={`rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
+                firmsExpandedRadius
+                  ? "border-cyan-400/45 bg-cyan-500/20 text-cyan-100"
+                  : "border-emerald-400/25 bg-forest-950/90 text-emerald-200 hover:border-emerald-400/40"
+              }`}
+            >
+              {firmsExpandedRadius ? "50 km Radius Box" : `${activeRadiusKm} km Target Box`}
+            </button>
             <select
               aria-label="FIRMS lookback days"
               value={firmsDays}
               onChange={(e) => {
                 const nextDays = Number(e.target.value);
                 setFirmsDays(nextDays);
-                refreshFirmsFeed(nextDays);
+                refreshFirmsFeed(nextDays, true, firmsSource, firmsExpandedRadius);
               }}
               className="rounded-xl border border-emerald-400/25 bg-forest-950/90 px-2.5 py-1.5 text-xs text-emerald-100 focus:outline-none focus:border-emerald-400"
             >
               <option value={1}>Last 24h</option>
-              <option value={2}>Last 48h</option>
+              <option value={2}>Last 48h (2d)</option>
               <option value={3}>Last 72h</option>
               <option value={5}>Last 5 days</option>
             </select>
             <button
               type="button"
-              onClick={() => refreshFirmsFeed(firmsDays)}
+              onClick={verifyFirmsKey}
+              disabled={firmsStatusLoading}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-400/35 bg-cyan-500/10 hover:bg-cyan-500/20 px-3 py-1.5 text-xs font-semibold text-cyan-200 transition disabled:opacity-50"
+            >
+              <ShieldCheck className={`h-3.5 w-3.5 ${firmsStatusLoading ? "animate-pulse" : ""}`} />
+              {firmsStatusLoading ? "Checking Key..." : "Verify MAP_KEY"}
+            </button>
+            <button
+              type="button"
+              onClick={() => refreshFirmsFeed(firmsDays, true, firmsSource, firmsExpandedRadius)}
               disabled={firmsLoading}
               className="inline-flex items-center gap-1.5 rounded-xl border border-orange-400/35 bg-orange-500/15 hover:bg-orange-500/25 px-3 py-1.5 text-xs font-semibold text-orange-100 transition disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${firmsLoading ? "animate-spin" : ""}`} />
-              {firmsLoading ? "Checking FIRMS..." : "Test / Refresh FIRMS"}
+              {firmsLoading ? "Checking FIRMS..." : "Refresh FIRMS"}
             </button>
             {activeFirms.status === "available" ? (
               <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/20 border border-emerald-400/35 px-2.5 py-0.5 text-[10px] font-bold tracking-wider text-emerald-200">
                 <CheckCircle2 className="h-3 w-3" />
-                CONNECTED ({fires.length} HITS)
+                CONNECTED ({fires.length} HITS{activeFirms.cached ? " • CACHED" : ""})
               </span>
             ) : activeFirms.status === "simulated" ? (
               <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 border border-amber-400/35 px-2.5 py-0.5 text-[10px] font-bold tracking-wider text-amber-200">
@@ -695,13 +813,37 @@ export default function MonitoringPage({ location, mode, scenario, refreshKey })
               </span>
             )}
             <span className="font-mono text-emerald-200/65">
-              Source: {activeFirms.provider || "NASA FIRMS"}
+              Source: {activeFirms.provider || "NASA FIRMS"} ({activeFirms.day_range || firmsDays}d)
             </span>
           </div>
-          <span className="text-[10px] text-amber-200/80">
-            Satellite hotspots are radiative thermal anomalies — not confirmed open fires or waste burning.
+          <span className="text-[10px] text-amber-200/85 font-medium">
+            {activeFirms.limitations ||
+              "NASA satellite thermal anomaly observations only — NOT confirmed fires or waste burning."}
           </span>
         </div>
+
+        {firmsKeyStatus && (
+          <div
+            className={`mb-4 rounded-xl border px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2 ${
+              firmsKeyStatus.valid
+                ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-200"
+                : "border-amber-400/30 bg-amber-500/10 text-amber-200"
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 shrink-0" />
+              <span>
+                <strong>NASA FIRMS mapkey_status:</strong> {firmsKeyStatus.message}
+              </span>
+            </div>
+            {firmsKeyStatus.transaction_limit !== null && firmsKeyStatus.transaction_limit !== undefined && (
+              <span className="font-mono text-[11px]">
+                Transactions: {firmsKeyStatus.current_transactions ?? 0} / {firmsKeyStatus.transaction_limit}
+                {firmsKeyStatus.transaction_interval ? ` (${firmsKeyStatus.transaction_interval})` : ""}
+              </span>
+            )}
+          </div>
+        )}
 
         {firmsLoading ? (
           <div className="flex items-center justify-center gap-3 rounded-xl border border-emerald-500/15 bg-forest-950/60 py-8 text-xs text-emerald-200">
@@ -746,11 +888,8 @@ export default function MonitoringPage({ location, mode, scenario, refreshKey })
         ) : fires.length === 0 ? (
           <EmptyState
             icon={Flame}
-            title="No Active Fire Detections in Bounding Box"
-            description={
-              activeFirms.message ||
-              `NASA FIRMS connected cleanly for ${location.name}, with 0 thermal anomalies detected in the selected window.`
-            }
+            title="No Satellite Thermal Anomalies Returned"
+            description="No satellite thermal anomalies detected in the selected area and period."
           />
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
@@ -777,7 +916,9 @@ export default function MonitoringPage({ location, mode, scenario, refreshKey })
                     <span>
                       FRP:{" "}
                       <strong className="font-mono">
-                        {fire.frp_mw !== null && fire.frp_mw !== undefined ? `${fire.frp_mw} MW` : "N/A"}
+                        {(fire.frp ?? fire.frp_mw) !== null && (fire.frp ?? fire.frp_mw) !== undefined
+                          ? `${fire.frp ?? fire.frp_mw} MW`
+                          : "N/A"}
                       </strong>
                     </span>
                     <span>
@@ -797,13 +938,15 @@ export default function MonitoringPage({ location, mode, scenario, refreshKey })
                     <span>
                       Pass:{" "}
                       <strong className="font-mono">
-                        {fire.daynight === "D" ? "Day" : fire.daynight === "N" ? "Night" : "N/A"}
+                        {fire.daynight === "D" ? "Day (D)" : fire.daynight === "N" ? "Night (N)" : "N/A"}
                       </strong>
                     </span>
                   </div>
                   <div className="text-[10px] font-mono text-emerald-200/65">
-                    Acquired: {formatTimestamp(fire.acquired_at || fire.detected_at)}
-                    {fire.acq_time_utc ? ` (${fire.acq_time_utc} UTC)` : ""}
+                    Acquired:{" "}
+                    {fire.acq_date && (fire.acq_time_utc || fire.acq_time)
+                      ? `${fire.acq_date} ${fire.acq_time_utc || fire.acq_time} UTC`
+                      : formatTimestamp(fire.acquired_at || fire.detected_at)}
                   </div>
                 </div>
               );

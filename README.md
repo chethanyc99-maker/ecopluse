@@ -75,10 +75,11 @@ flowchart TB
 5. **Scikit-Learn Anomaly Detection & Baseline Comparison**: Reproducible `IsolationForest` pipeline with historical quality filtering, consecutive-step persistence checks (`persistent_anomaly` vs `single_point_transient`), structured `AnomalyRecord` persistence in SQLite, comparison against a univariate Z-score statistical baseline, and `GET /api/ml/evaluate-reviewed` field evaluation against verified/rejected reports.
 6. **Hyperlocal GIS Map**: Interactive **React Leaflet + OpenStreetMap** map with multi-select toggles across **AQ Stations**, **PM2.5/PM10**, **NASA FIRMS Fires**, **Smoke Reports**, **Waste Burning**, **Heat Zones (Est.)**, **Water Stagnation**, **Flood Reports**, and **Air Estimates (Est.)**, plus zoom-aware marker clustering, OpenStreetMap Nominatim location search, GPS lock, time filters (`1h`, `24h`, `7d`, `all`), dashed interpolated-estimate badges, and inline moderation.
 7. **Citizen Reporting & Moderation**: Supports `waste_burning`, `smoke`, `dust_pollution`, `stagnant_water`, `flooding`, `industrial_pollution`, and `other`, optional `observed_at` timestamps, click-to-pin mini-map, magic-byte photo validation (`PNG`/`JPG`/`WEBP`, 5 MB max, UUID filenames), rapid exact-duplicate `409` protection + nearby corroboration flags, and `Submitted (Pending)` / `Under Review` / `Verified` / `Resolved` / `Rejected` workflow.
-8. **Early-Warning Alert Engine**: Covers all 7 trigger types (sudden air spike, unusual PM2.5/PM10, extreme heat, nearby fire hotspot, repeated smoke reports, water stagnation, flood warning) with configurable thresholds, 60-min / 15-km deduplication, automatic expiration (`expires_at`), verification state, and explicit `Uncertain Data` caveats.
-9. **Analytics & Location Comparison**: Hourly/daily trends, category distribution, historical anomaly counts, multi-location AQI/PM2.5 comparison, citizen report location distribution, and 7-day vs. 30-day aggregates.
-10. **Grounded EcoPulse AI Assistant & Settings**: Interactive assistant backed strictly by telemetry and SQLite records (`POST /api/assistant/ask`) citing timestamps, sources, observation types, and caveats (with optional `GEMINI_API_KEY` synthesis and zero-key deterministic fallback), alongside a Settings page displaying non-secret API status, configurable thresholds, Demo Mode scenarios, and browser map/alert preferences.
-11. **6 Controlled Hackathon Demo Scenarios**: *Normal Baseline*, *Sudden PM2.5 Surge*, *Extreme Heat*, *Nearby Fire Hotspot Observation*, *Citizen Waste Burning*, *Compound Multi-Hazard*, and *Data Source Stale/Unavailable*, isolated from live records.
+8. **Pollution Before You Go (Travel Risk Checker & Interactive Route Display)**: Pre-trip route corridor analyzer integrating **Google Routes API v2** (optional) or open **OSM OSRM** routing across `driving`, `walking`, `cycling`, `motorcycle`, and `public_transport` (when supported), interactive color-coded polyline segments (**Green/Yellow/Orange/Red/Grey** per documented US EPA AQI breakpoints, keeping unavailable data Grey), **Start** full-screen route navigation & live risk HUD (with optional live GPS `watchPosition` cursor tracking anchored to **Start Point A**), turn-by-turn directions (`steps`) with click-to-focus map navigation, collapsible Route Details panel & zoom controls, evidence-backed alternative route comparison (explaining why shortest may not be cleanest), corridor polyline resampling (`1–3 km`), batched **Open-Meteo Air Quality & Weather**, perpendicular route distance to **OpenAQ v3 / CPCB** physical monitoring stations, **NASA FIRMS** corridor scans (strictly labeled as unconfirmed satellite anomalies), clear separation between route-average exposure and worst peak section, and separate US AQI vs Indian CPCB NAQI reporting.
+9. **Early-Warning Alert Engine**: Covers all 7 trigger types (sudden air spike, unusual PM2.5/PM10, extreme heat, nearby fire hotspot, repeated smoke reports, water stagnation, flood warning) with configurable thresholds, 60-min / 15-km deduplication, automatic expiration (`expires_at`), verification state, and explicit `Uncertain Data` caveats.
+10. **Analytics & Location Comparison**: Hourly/daily trends, category distribution, historical anomaly counts, multi-location AQI/PM2.5 comparison, citizen report location distribution, and 7-day vs. 30-day aggregates.
+11. **Grounded EcoPulse AI Assistant & Settings**: Interactive assistant backed strictly by telemetry and SQLite records (`POST /api/assistant/ask`) citing timestamps, sources, observation types, and caveats (with optional `GEMINI_API_KEY` synthesis and zero-key deterministic fallback), alongside a Settings page displaying non-secret API status, configurable thresholds, Demo Mode scenarios, and browser map/alert preferences.
+12. **6 Controlled Hackathon Demo Scenarios**: *Normal Baseline*, *Sudden PM2.5 Surge*, *Extreme Heat*, *Nearby Fire Hotspot Observation*, *Citizen Waste Burning*, *Compound Multi-Hazard*, and *Data Source Stale/Unavailable*, isolated from live records.
 
 ---
 
@@ -121,18 +122,23 @@ ecopulse-hackathon-starter/
 │   │   │   ├── monitoring.py
 │   │   │   ├── incidents.py
 │   │   │   ├── ml.py
-│   │   │   └── assistant.py
+│   │   │   ├── assistant.py
+│   │   │   └── travel.py
 │   │   └── services/
 │   │       ├── cpcb_aqi.py
 │   │       ├── data_quality.py
 │   │       ├── external_apis.py
+│   │       ├── geo_service.py
+│   │       ├── travel_service.py
 │   │       ├── demo_service.py
 │   │       └── recommendation_engine.py
 │   └── tests/
 │       ├── conftest.py
 │       ├── test_api.py
 │       ├── test_ml_pipeline.py
-│       └── test_upgrades.py
+│       ├── test_upgrades.py
+│       ├── test_dynamic_location.py
+│       └── test_travel_risk.py
 └── frontend/
     ├── .env.example
     ├── index.html
@@ -158,6 +164,8 @@ ecopulse-hackathon-starter/
             ├── AlertsPage.jsx
             ├── ReportingPage.jsx
             ├── AnalyticsPage.jsx
+            ├── TravelRiskPage.jsx
+            ├── DataSourcesPage.jsx
             ├── RecommendationsPage.jsx
             ├── AssistantPage.jsx
             └── SettingsPage.jsx
@@ -173,11 +181,13 @@ Copy `backend/.env.example` to `backend/.env` (excluded from Git via `.gitignore
 cp backend/.env.example backend/.env
 ```
 
-- **`NASA_FIRMS_MAP_KEY`**: Free FIRMS `MAP_KEY` (<https://firms.modaps.eosdis.nasa.gov/api/map_key/>) using `VIIRS_SNPP_NRT` by default. Kept strictly in `backend/.env` and never exposed to the frontend.
+- **`NASA_FIRMS_MAP_KEY`**: Free FIRMS `MAP_KEY` (<https://firms.modaps.eosdis.nasa.gov/api/map_key/>) defaulting to `VIIRS_NOAA20_NRT` (`2`-day window, Bengaluru bounding box `77.4,12.8,77.8,13.2`). Kept strictly in `backend/.env` and never exposed to the frontend.
 - **`DEFAULT_LOCATION_NAME` / `DEFAULT_LATITUDE` / `DEFAULT_LONGITUDE`**: Initial default & demo region (`Bengaluru`, `12.9716`, `77.5946`).
 - **`OPEN_METEO_WEATHER_URL` / `OPEN_METEO_AIR_QUALITY_URL`**: Work immediately with **no API key**.
 - **`OPENAQ_API_KEY`**: Free OpenAQ v3 key (<https://explore.openaq.org/account>) for ground station monitors.
 - **`DATA_GOV_IN_API_KEY`**: Free OGD Platform India key for CPCB CAAQMS stations (resource `3b01bcb8-0b14-4abf-b6f2-c1bfd384ba69`).
+- **`GOOGLE_ROUTES_API_KEY`** *(optional)*: Google Routes API v2 key enabling traffic-aware `TWO_WHEELER`, `DRIVE`, `WALK`, and `TRANSIT` (Public Transport) corridor geometry for **Pollution Before You Go**. When unset, EcoPulse automatically uses keyless **OpenStreetMap OSRM** routing for road and pedestrian routes (`public_transport` explicitly reports that `GOOGLE_ROUTES_API_KEY` is required).
+- **`OSRM_BASE_URL`**: Defaults to `https://router.project-osrm.org`.
 - **`GEMINI_API_KEY`**: Optional key to polish AI Assistant prose over grounded context; the grounded rule-based engine works offline with no LLM key.
 - **`STALE_DATA_THRESHOLD_MINUTES`**: Default `180` minutes.
 - **`AQI_ALERT_THRESHOLD`, `PM25_ALERT_THRESHOLD`, `PM10_ALERT_THRESHOLD`, `HEAT_ALERT_THRESHOLD_C`, `RAIN_FLOOD_THRESHOLD_MM`, `ALERT_COOLDOWN_MINUTES`, `ALERT_EXPIRY_HOURS`**: Configurable server alert thresholds.
@@ -253,6 +263,75 @@ EcoPulse includes a [render.yaml](render.yaml) Blueprint defining both services 
 
 ---
 
+## Predictive Environmental Risk Intelligence
+
+GreenPulse / EcoPulse includes a location-based **Predictive Environmental Risk Intelligence** module (`backend/app/ml/predictive_engine.py`, `backend/app/routers/predictive.py`, `frontend/src/pages/PredictiveRiskPage.jsx`) forecasting short-term environmental risk across **1H, 3H, 6H, 12H, and 24H** horizons.
+
+### Methodology & Thresholds
+- **Collinearity-Safe 0–100 Environmental Risk Score** (informational decision-support index, not an official or medically validated scale):
+  - `0–20`: Low Risk
+  - `21–40`: Moderate Risk
+  - `41–60`: Elevated Risk
+  - `61–80`: High Risk
+  - `81–100`: Severe Risk
+  - Particulates and AQI use a bounded max-envelope (`max(US AQI, PM2.5, PM10)`) + orthogonal gaseous modifier (`max 55 pts`); thermal stress uses `max(ambient °C, Steadman apparent °C)` once (`max 25 pts`); low-wind dispersion trap, spike momentum, and anomaly signals contribute up to `20 pts`.
+- **Hybrid ML + Physical Forecast Engine**:
+  - When `>= 12` clean persisted SQLite records and `>= 28` clean hourly time-series points exist, Scikit-learn `RandomForestRegressor` models predict horizon deltas using causal lags and cyclical time-of-day features, evaluated on a strict **75/25 chronological holdout split** (`MAE`, `RMSE`, and persistence comparison) before blending with Open-Meteo forecasts.
+  - When historical data is insufficient, EcoPulse switches automatically to a weighted moving-average/trend baseline (`"Limited historical data – baseline estimate."`) and withholds uncalibrated confidence percentages.
+  - Matured predictions persisted in SQLite (`risk_predictions`) are automatically reconciled against subsequent observations to track live prediction error (`actual_risk_score`, `prediction_error`).
+
+### Manual Testing Guide (Predictive Risk)
+1. Start backend (`cd backend && uvicorn app.main:app --reload`) and frontend (`cd frontend && npm.cmd run dev`).
+2. Open **Predict AI** in the top navigation bar (or click **Predictive Outlook** on the Overview dashboard).
+3. Switch look-ahead windows (**1H | 3H | 6H | 12H | 24H**) and verify the Predicted Risk Card, Historical-vs-Predicted timeline chart, Indicator Forecast provenance table, Risk Explanation reasons, and Leaflet map update cleanly.
+4. Change locations via header search, GPS, or clicking directly on the Predictive Leaflet map; verify predictions remain strictly scoped to the chosen coordinates.
+5. Switch to **Demo Mode -> Stale / Offline** to confirm `"Prediction currently unavailable."` is shown without fabricated numbers.
+
+---
+
+## Smart Environmental Alert & Early Warning System
+
+GreenPulse / EcoPulse runs a centralized alert & early-warning architecture (`backend/app/services/alert_engine.py`, `backend/app/services/background_monitor.py`, `backend/app/routers/alerts.py`, `frontend/src/components/NotificationBell.jsx`, `frontend/src/pages/AlertsPage.jsx`, `frontend/public/sw.js`).
+
+### Alert Types, Severity & Thresholds
+- **Four Distinct Alert Types**:
+  1. `current_condition`: Threshold/spike warnings for **US EPA AQI (0–500)** (with CPCB NAQI noted where eligible in India), PM2.5, PM10, gaseous pollutants (`NO2`, `SO2`, `O3`), extreme heat (`temperature_c` / `apparent_temp_c`), heavy rainfall/flood risk, and **NASA FIRMS** thermal anomalies (explicitly labeled as unconfirmed satellite detections, never auto-classified as confirmed fires).
+  2. `ai_anomaly`: Isolation Forest / Z-score outlier alerts (`persistence` tracked via transient vs persistent status).
+  3. `predictive_warning`: Forward risk escalation alerts (+1H to +24H) when the Predictive Risk Engine projects `>= 61/100` High/Severe risk or sharp upward surge (`>= +18 pts`), skipped strictly if telemetry is stale or unavailable.
+  4. `community_report`: Geo-scoped citizen submissions (`[REPORTED - UNVERIFIED]` preliminary flag) that upgrade automatically upon moderator verification or close on rejection/resolution.
+- **Severity Tiers**: `LOW` (Green), `MODERATE` (Yellow), `HIGH` (Orange), `CRITICAL` (Red), governed by configurable thresholds in `backend/app/config.py` / `.env`.
+- **Cooldown Deduplication, Escalation & Expiry**: Active alerts within `ALERT_COOLDOWN_MINUTES` update occurrence counts cleanly unless severity escalates (`MODERATE -> HIGH -> CRITICAL`) or pollutant spikes surge sharply; expired alerts (`expires_at < now`) transition cleanly to `expired`.
+- **Notification Delivery & User Preferences**: In-app Notification Bell (`unread_count`, `mark read`, `mark all read`), opt-in Service Worker browser notifications (`/sw.js`, permission requested strictly on user click in **Settings**), optional backend SMTP email (`SMTP_HOST`), and SQLite `alert_preferences` (severity, categories, radius km, monitored locations).
+
+### Manual Testing Guide (Smart Alerts)
+1. Start backend (`cd backend && uvicorn app.main:app --reload`) and frontend (`cd frontend && npm.cmd run dev`).
+2. Switch to **Demo Mode -> Pollution Spike** or **Extreme Heat** and inspect the header **Notification Bell** badge and **Alerts** Notification Center (5 severity/status cards, category & severity filters, 30s auto-refresh, and **View Details** modal).
+3. Submit a citizen hazard report on **Citizen Reports** -> confirm a `[REPORTED - UNVERIFIED]` proximity alert appears; verify it -> confirm upgrade to `Verified Citizen Report`.
+4. Open **Risk Map** -> confirm severity-colored `Early Alerts` markers display with exact Haversine distance (`km`) from the selected point.
+5. Open **Settings** -> customize minimum severity, categories, radius (`km`), pinned background locations, or click **Enable Phone Notifications** to authorize Web Push notifications.
+
+---
+
+## Real-Time Mobile Push Notifications & PWA
+
+GreenPulse AI functions as an installable **Progressive Web App (PWA)** (`frontend/public/manifest.webmanifest`, `frontend/public/sw.js`, `frontend/public/offline.html`) paired with server-side **VAPID Web Push** (`pywebpush` in `backend/app/services/push_service.py` and `backend/app/routers/push.py`) so environmental alerts can reach Android and iPhone Home Screen web apps even when the tab is closed.
+
+### Setup VAPID Keys & PWA Icons
+Run the included zero-dependency helper script once inside `backend/`:
+```bash
+cd backend
+pip install -r requirements.txt
+python scripts/setup_pwa_and_vapid.py
+```
+This writes `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`, and `PUSH_ADMIN_TOKEN` into `backend/.env` (excluded from Git via `.gitignore`) and generates PNG icons alongside existing SVG assets.
+
+### Mobile Installation & Verification Steps
+1. **Android Chrome / PWA**: Open the HTTPS (or localhost dev) URL in Chrome -> tap browser menu **Install App** (or click **Install GreenPulse App (PWA)** in **Settings**) -> open **Settings** -> tap **Enable Phone Notifications** -> tap **SEND TEST NOTIFICATION**.
+2. **iPhone / iPad Safari (iOS 16.4+)**: Open the HTTPS URL in Safari -> tap **Share → Add to Home Screen** -> launch **GreenPulse** from your Home Screen icon -> open **Settings** -> tap **Enable Phone Notifications** -> tap **SEND TEST NOTIFICATION**.
+3. **Closed-Tab & Click Routing Check**: Close/minimize the PWA window, send an alert via **SEND TEST NOTIFICATION** (or `POST /api/alerts/evaluate`), tap the OS lock-screen/banner notification, and confirm GreenPulse AI launches directly into `Alerts`.
+
+---
+
 ## Hackathon Demo Instructions
 
 1. Start in **Live Data** mode to view real Open-Meteo telemetry, data freshness, data-quality breakdown, and API configuration posture in **Settings**.
@@ -276,13 +355,28 @@ EcoPulse includes a [render.yaml](render.yaml) Blueprint defining both services 
 | `POST` | `/api/aqi/cpcb` | Official CPCB NAQI breakpoint interpolation & completeness validator |
 | `GET` | `/api/dashboard` | Unified overview payload (metrics, 5-domain risk, CPCB NAQI, 5d forecast, anomalies) |
 | `GET` | `/api/environmental-data` | Live Open-Meteo, OpenAQ v3, CPCB, FIRMS telemetry + 8-dim data quality (or Demo) |
-| `GET` | `/api/firms` | Official NASA FIRMS area CSV fire detections for bounding box or coordinates |
+| `GET` | `/api/firms/status` | Verify `NASA_FIRMS_MAP_KEY` via official NASA FIRMS `mapkey_status` endpoint |
+| `GET` | `/api/firms/detections` | Official NASA FIRMS Area CSV detections (`VIIRS_NOAA20_NRT`, Bengaluru `77.4,12.8,77.8,13.2`, 2d, cached) |
+| `GET` | `/api/firms` | Legacy NASA FIRMS area CSV endpoint for bounding box or coordinates |
 | `GET` | `/api/measurements` | Historical measurements from SQLite |
 | `GET` | `/api/monitoring-stations` | Persisted station list and latest readings |
-| `GET` | `/api/risk-map` | GIS map layers (`monitoring_station`, `pm_measurement`, `fire_hotspot`, report layers, estimates) |
-| `GET` | `/api/alerts` | Alert list with auto-expiration, verification status & uncertainty filters |
+| `GET` | `/api/risk-map` | GIS map layers (`monitoring_station`, `pm_measurement`, `fire_hotspot`, `environmental_alert`, `predictive_risk`, reports, estimates) |
+| `GET` | `/api/alerts` | Filterable alert feed (`status`, `severity`, `category`, `alert_type`, spatial proximity) |
+| `GET` | `/api/alerts/summary` | Alert severity/status counts + unread notification badge counter |
+| `GET` | `/api/alerts/nearby` | Proximity-sorted nearby environmental & citizen alerts with Haversine `distance_km` |
+| `GET` | `/api/alerts/{id}` | Full alert detail payload including triggering readings & metadata |
+| `POST` | `/api/alerts/evaluate` | Trigger an on-demand monitoring + predictive early-warning sweep |
 | `POST` | `/api/alerts` | Dispatch manual alert |
 | `PATCH` | `/api/alerts/{id}/status` | Acknowledge, resolve, reopen, or mark expired |
+| `GET` | `/api/notifications` | In-app notification inbox & unread count |
+| `POST` | `/api/notifications/{id}/read` | Mark notification read |
+| `POST` | `/api/notifications/read-all` | Mark all unread notifications in active scope as read |
+| `GET` / `PUT` | `/api/alert-preferences` | Read and persist notification severity, categories, monitored locations & radius |
+| `GET` | `/api/push/status` | Inspect VAPID readiness (`vapid_public_key` only), active device count & subscription match |
+| `POST` | `/api/push/subscribe` | Save browser/phone Web Push VAPID keys (`p256dh`, `auth`) cleanly in SQLite |
+| `POST` | `/api/push/unsubscribe` | Deactivate a matching device push subscription endpoint |
+| `POST` | `/api/push/test` | Send connectivity test ping to caller's subscribed device (`accepted_by_push_service`) |
+| `POST` | `/api/push/send` | Protected broadcast dispatch requiring `X-Push-Admin-Token` (`PUSH_ADMIN_TOKEN`) |
 | `GET` | `/api/reports` | Citizen reports with category, moderation status, date & search filters |
 | `POST` | `/api/reports` | Submit hazard report (JSON / multipart image upload, duplicate checks) |
 | `PATCH` | `/api/reports/{id}/verify` | Transition report status (`pending`, `under_review`, `verified`, `resolved`, `rejected`) |
@@ -294,8 +388,15 @@ EcoPulse includes a [render.yaml](render.yaml) Blueprint defining both services 
 | `GET` | `/api/ml/evaluate-reviewed` | Benchmark against reviewed `verified` vs `rejected` field reports |
 | `POST` | `/api/ml/evaluate` | Supervised benchmark against caller-supplied labeled records |
 | `GET` | `/api/ml/anomalies` | List persisted structured `AnomalyRecord` detections |
+| `GET` | `/api/predictive-risk` | Location-based short-term predictive risk (`1H/3H/6H/12H/24H`) with explainable factors |
+| `GET` | `/api/predictive-risk/comparison` | Side-by-side comparison across all 5 predictive horizons |
+| `GET` | `/api/predictive-risk/history` | Persisted `risk_predictions` log and observation reconciliation error metrics |
 | `POST` | `/api/assistant/ask` | Grounded AI Environmental Assistant Q&A |
 | `GET` | `/api/settings/system` | Active non-secret thresholds, database backend & API configuration state |
+| `POST` | `/api/travel/analyze` | Analyze route corridor exposure, stations, FIRMS, & alternatives before travel |
+| `GET` | `/api/travel/route` | Obtain route polyline geometry, duration, distance & sampled waypoints |
+| `GET` | `/api/travel/air-quality` | Batched Open-Meteo AQ + weather telemetry along corridor coordinates |
+| `GET` | `/api/travel/nearby-stations` | Physical OpenAQ v3 & CPCB stations near route with perpendicular route distances |
 | `GET` / `POST` | `/api/demo/scenarios`, `/api/demo/scenario` | Inspect and switch synthetic demo scenarios |
 | `GET` | `/api/recommendations` | Fetch advisory guidance across air, heat, fire/smoke, stagnation, and flood |
 

@@ -11,7 +11,7 @@ settings = get_settings()
 
 db_url = settings.sqlalchemy_database_url
 is_sqlite = db_url.startswith("sqlite")
-connect_args = {"check_same_thread": False} if is_sqlite else {}
+connect_args = {"check_same_thread": False, "timeout": 30.0} if is_sqlite else {}
 
 engine = create_engine(
     db_url,
@@ -26,6 +26,7 @@ if is_sqlite:
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON;")
         cursor.execute("PRAGMA journal_mode=WAL;")
+        cursor.execute("PRAGMA busy_timeout=30000;")
         cursor.close()
 
 
@@ -72,6 +73,10 @@ def _migrate_sqlite_columns() -> None:
             ("domain_scores_json", "JSON"),
         ],
         "environmental_alerts": [
+            ("alert_type", "VARCHAR(48) DEFAULT 'current_condition'"),
+            ("data_source", "VARCHAR(160)"),
+            ("risk_score", "FLOAT"),
+            ("metadata_json", "JSON"),
             ("verification_status", "VARCHAR(32) DEFAULT 'unverified_preliminary'"),
             ("expires_at", "DATETIME"),
             ("is_uncertain", "BOOLEAN DEFAULT 0"),

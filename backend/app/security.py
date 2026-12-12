@@ -1,12 +1,13 @@
 """Security utilities: sliding-window rate limiting and safe image upload validation."""
 
+import hmac
 import time
 import uuid
 from collections import defaultdict, deque
 from pathlib import Path
-from typing import Deque, Dict, Tuple
+from typing import Deque, Dict, Optional, Tuple
 
-from fastapi import HTTPException, Request, UploadFile, status
+from fastapi import Header, HTTPException, Request, UploadFile, status
 
 from .config import get_settings
 
@@ -46,6 +47,33 @@ def enforce_write_rate_limit(request: Request) -> None:
     settings = get_settings()
     client_ip = request.client.host if request.client else "unknown"
     rate_limiter.check(f"write:{client_ip}", limit=settings.write_rate_limit_per_minute, window_seconds=60)
+
+
+def enforce_push_rate_limit(request: Request) -> None:
+    client_ip = request.client.host if request.client else "unknown"
+    rate_limiter.check(f"push:{client_ip}", limit=20, window_seconds=60)
+
+
+def verify_push_admin_token(
+    x_push_admin_token: Optional[str] = Header(default=None, alias="X-Push-Admin-Token"),
+    authorization: Optional[str] = Header(default=None),
+) -> None:
+    """Require configured PUSH_ADMIN_TOKEN for manual broadcast push endpoints."""
+    settings = get_settings()
+    expected = (settings.push_admin_token or "").strip()
+    if not expected:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Broadcast push dispatch is disabled until PUSH_ADMIN_TOKEN is configured in backend environment variables.",
+        )
+    candidate = (x_push_admin_token or "").strip()
+    if not candidate and authorization and authorization.lower().startswith("bearer "):
+        candidate = authorization[7:].strip()
+    if not candidate or not hmac.compare_digest(candidate, expected):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or missing push authorization token.",
+        )
 
 
 def _detect_image_type(content: bytes) -> str:

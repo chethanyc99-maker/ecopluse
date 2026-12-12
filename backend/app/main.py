@@ -12,13 +12,14 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .config import PROJECT_ROOT, get_settings
 from .database import SessionLocal, init_db
-from .routers import assistant, incidents, ml, monitoring
+from .routers import alerts, assistant, incidents, ml, monitoring, predictive, push, travel
 from .seed import seed_initial_users
+from .services.background_monitor import start_background_monitor, stop_background_monitor
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Initialize SQLite schema, upload folder, and seed default roles on startup."""
+    """Initialize SQLite schema, seed default roles, and run singleton background alert monitor."""
     settings = get_settings()
     settings.upload_path.mkdir(parents=True, exist_ok=True)
     settings.ml_artifact_path.mkdir(parents=True, exist_ok=True)
@@ -28,7 +29,11 @@ async def lifespan(_app: FastAPI):
         seed_initial_users(db)
     finally:
         db.close()
-    yield
+    start_background_monitor()
+    try:
+        yield
+    finally:
+        await stop_background_monitor()
 
 
 settings = get_settings()
@@ -112,9 +117,13 @@ def root():
 
 
 app.include_router(monitoring.router, prefix="/api")
+app.include_router(alerts.router, prefix="/api")
+app.include_router(push.router, prefix="/api")
 app.include_router(incidents.router, prefix="/api")
 app.include_router(ml.router, prefix="/api")
 app.include_router(assistant.router, prefix="/api")
+app.include_router(travel.router, prefix="/api")
+app.include_router(predictive.router, prefix="/api")
 
 if settings.serve_frontend and (_frontend_dist / "index.html").is_file():
     _assets_dir = _frontend_dist / "assets"

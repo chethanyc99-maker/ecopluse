@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
@@ -20,9 +21,6 @@ from ..models import (
     RiskAssessment,
 )
 from ..schemas import (
-    AlertCreateRequest,
-    AlertOut,
-    AlertStatusUpdateRequest,
     AnalyzeRiskRequest,
     HazardReportCreate,
     HazardReportOut,
@@ -35,16 +33,18 @@ from ..security import (
     resolve_safe_upload_file,
     save_validated_image,
 )
+from ..services.alert_engine import sync_alert_for_hazard_report
 from ..services.demo_service import (
     DEMO_SCENARIOS,
     build_demo_environmental_payload,
+    ensure_demo_scenario_seeded,
     get_active_demo_scenario,
     sync_demo_scenario_records,
 )
 from ..services.external_apis import fetch_live_environmental_data, persist_live_telemetry
 from ..utils import ensure_utc_naive, haversine_km, to_iso_utc, utc_now
 
-router = APIRouter(tags=["Alerts, Reports & AI Risk"])
+router = APIRouter(tags=["Reports, Analytics & AI Risk"])
 
 CATEGORY_LABELS: Dict[str, str] = {
     "waste_burning": "Waste Burning",
@@ -52,6 +52,7 @@ CATEGORY_LABELS: Dict[str, str] = {
     "dust_pollution": "Dust Pollution",
     "stagnant_water": "Stagnant Water",
     "flooding": "Flood Hazard",
+    "excessive_heat": "Excessive Heat",
     "industrial_pollution": "Industrial Pollution",
     "other": "Other Hazard",
 }
@@ -72,119 +73,8 @@ def _default_report_title(category: str, location_name: str) -> str:
 
 
 # ==============================================================================
-# Alerts Endpoints
-# ==============================================================================
-
-
-@router.get(
-    "/alerts",
-    response_model=List[AlertOut],
-    dependencies=[Depends(enforce_read_rate_limit)],
-)
-def list_alerts(
-    status_filter: Optional[str] = Query(default=None, alias="status"),
-    severity: Optional[str] = Query(default=None),
-    mode: str = Query(default="live", pattern="^(live|demo)$"),
-    scenario: Optional[str] = Query(default=None),
-    include_simulated: bool = Query(default=False),
-    limit: int = Query(default=100, ge=1, le=500),
-    db: Session = Depends(get_db),
-) -> List[EnvironmentalAlert]:
-    """List automated and manual environmental alerts after automatically expiring outdated ones."""
-    now = utc_now()
-    db.query(EnvironmentalAlert).filter(
-        EnvironmentalAlert.status == "active",
-        EnvironmentalAlert.expires_at.is_not(None),
-        EnvironmentalAlert.expires_at < now,
-    ).update({"status": "expired"}, synchronize_session=False)
-    db.commit()
-
-    query = db.query(EnvironmentalAlert)
-    if mode == "demo":
-        chosen = scenario if scenario in DEMO_SCENARIOS else get_active_demo_scenario()
-        query = query.filter(
-            (EnvironmentalAlert.is_simulated.is_(False))
-            | (
-                (EnvironmentalAlert.is_simulated.is_(True))
-                & (EnvironmentalAlert.demo_scenario == chosen)
-            )
-        )
-    elif not include_simulated:
-        query = query.filter(EnvironmentalAlert.is_simulated.is_(False))
-
-    if status_filter and status_filter.lower() != "all":
-        query = query.filter(EnvironmentalAlert.status == status_filter.lower())
-    if severity and severity.lower() != "all":
-        query = query.filter(EnvironmentalAlert.severity == severity.upper())
-
-    return query.order_by(EnvironmentalAlert.detected_at.desc()).limit(limit).all()
-
-
-@router.post(
-    "/alerts",
-    response_model=AlertOut,
-    status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(enforce_write_rate_limit)],
-)
-def create_alert(
-    payload: AlertCreateRequest,
-    db: Session = Depends(get_db),
-) -> EnvironmentalAlert:
-    """Create and persist a new environmental warning alert."""
-    now = utc_now()
-    alert = EnvironmentalAlert(
-        title=payload.title.strip(),
-        location_name=payload.location_name.strip(),
-        latitude=payload.latitude,
-        longitude=payload.longitude,
-        severity=payload.severity,
-        category=payload.category.strip(),
-        explanation=payload.explanation.strip(),
-        recommended_action=payload.recommended_action.strip(),
-        status="active",
-        source_type=payload.source_type.strip(),
-        verification_status="corroborated",
-        expires_at=now + timedelta(hours=get_settings().alert_expiry_hours),
-        is_simulated=False,
-        detected_at=now,
-    )
-    db.add(alert)
-    db.commit()
-    db.refresh(alert)
-    return alert
-
-
-@router.patch(
-    "/alerts/{alert_id}/status",
-    response_model=AlertOut,
-    dependencies=[Depends(enforce_write_rate_limit)],
-)
-def update_alert_status(
-    alert_id: int,
-    payload: AlertStatusUpdateRequest,
-    db: Session = Depends(get_db),
-) -> EnvironmentalAlert:
-    """Acknowledge, resolve, or reopen an environmental alert."""
-    alert = db.query(EnvironmentalAlert).filter(EnvironmentalAlert.id == alert_id).first()
-    if not alert:
-        raise HTTPException(status_code=404, detail=f"Alert {alert_id} not found.")
-
-    now = utc_now()
-    alert.status = payload.status
-    if payload.status == "acknowledged":
-        alert.acknowledged_at = now
-    elif payload.status == "resolved":
-        alert.resolved_at = now
-    else:
-        alert.resolved_at = None
-
-    db.commit()
-    db.refresh(alert)
-    return alert
-
-
-# ==============================================================================
 # Citizen Hazard Reports Endpoints
+# (Early warning alert, notification & preference routes live cleanly in routers/alerts.py)
 # ==============================================================================
 
 
@@ -211,6 +101,7 @@ def list_reports(
     query = db.query(HazardReport)
     if mode == "demo":
         chosen = scenario if scenario in DEMO_SCENARIOS else get_active_demo_scenario()
+        ensure_demo_scenario_seeded(db, chosen, include_risk=False)
         query = query.filter(
             (HazardReport.is_simulated.is_(False))
             | (
@@ -252,6 +143,76 @@ def list_reports(
     return query.order_by(HazardReport.created_at.desc()).limit(limit).all()
 
 
+@router.get(
+    "/reports/nearby",
+    dependencies=[Depends(enforce_read_rate_limit)],
+)
+def get_nearby_reports(
+    latitude: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    longitude: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    lat: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    lon: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    radius_km: float = Query(default=10.0, ge=1.0, le=250.0),
+    category: Optional[str] = Query(default=None),
+    verification_status: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    mode: str = Query(default="live", pattern="^(live|demo)$"),
+    scenario: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Return citizen hazard reports within radius_km of the selected coordinates sorted nearest-first."""
+    settings = get_settings()
+    target_lat = latitude if latitude is not None else (lat if lat is not None else settings.default_latitude)
+    target_lon = longitude if longitude is not None else (lon if lon is not None else settings.default_longitude)
+
+    query = db.query(HazardReport)
+    if mode == "demo":
+        chosen = scenario if scenario in DEMO_SCENARIOS else get_active_demo_scenario()
+        ensure_demo_scenario_seeded(db, chosen, include_risk=False)
+        query = query.filter(
+            (HazardReport.is_simulated.is_(False))
+            | (
+                (HazardReport.is_simulated.is_(True))
+                & (HazardReport.demo_scenario == chosen)
+            )
+        )
+    else:
+        query = query.filter(HazardReport.is_simulated.is_(False))
+
+    if category and category.lower() != "all":
+        query = query.filter(HazardReport.category == category.lower())
+    if verification_status and verification_status.lower() != "all":
+        norm_st = "pending" if verification_status.lower() == "submitted" else verification_status.lower()
+        query = query.filter(HazardReport.verification_status == norm_st)
+    if search:
+        term = f"%{search.strip()}%"
+        query = query.filter(
+            HazardReport.title.ilike(term)
+            | HazardReport.description.ilike(term)
+            | HazardReport.location_name.ilike(term)
+        )
+
+    rows = query.order_by(HazardReport.created_at.desc()).limit(limit).all()
+    nearby: List[Dict[str, Any]] = []
+    for rep in rows:
+        dist = haversine_km(target_lat, target_lon, rep.latitude, rep.longitude)
+        if mode == "demo" or dist <= float(radius_km):
+            item = HazardReportOut.model_validate(rep).model_dump(mode="json")
+            item["distance_km"] = dist
+            item["is_confirmed"] = rep.verification_status in ("verified", "resolved")
+            nearby.append(item)
+
+    nearby.sort(key=lambda r: (r["distance_km"], -(r["id"] or 0)))
+    return {
+        "center": {"latitude": target_lat, "longitude": target_lon},
+        "radius_km": float(radius_km),
+        "mode": mode,
+        "count": len(nearby),
+        "reports": nearby,
+    }
+
+
 @router.post(
     "/reports",
     response_model=HazardReportOut,
@@ -291,7 +252,10 @@ async def create_hazard_report(
     try:
         validated = HazardReportCreate(**raw_data)
     except ValidationError as exc:
-        raise HTTPException(status_code=422, detail=exc.errors())
+        raise HTTPException(
+            status_code=422,
+            detail=jsonable_encoder(exc.errors(), custom_encoder={Exception: str}),
+        )
 
     now = utc_now()
     obs_dt = ensure_utc_naive(validated.observed_at) or now
@@ -356,6 +320,8 @@ async def create_hazard_report(
         updated_at=now,
     )
     db.add(report)
+    db.flush()
+    sync_alert_for_hazard_report(db, report, is_new_submission=True)
     db.commit()
     db.refresh(report)
     return report
@@ -376,63 +342,31 @@ def verify_hazard_report(
     if not report:
         raise HTTPException(status_code=404, detail=f"Hazard report {report_id} not found.")
 
+    norm_status = (
+        "pending"
+        if payload.verification_status == "submitted"
+        else payload.verification_status
+    )
     now = utc_now()
-    report.verification_status = payload.verification_status
+    report.verification_status = norm_status
     report.verified_by = payload.verified_by.strip()
     notes_clean = payload.verification_notes.strip() if payload.verification_notes else None
     report.verification_notes = notes_clean
-    if payload.verification_status in ("verified", "rejected"):
+    if norm_status in ("verified", "rejected"):
         report.verified_at = now
-    elif payload.verification_status == "resolved":
+    elif norm_status == "resolved":
         report.resolved_at = now
         report.resolution_notes = notes_clean
     else:
         report.verified_at = None
     report.updated_at = now
 
-    if (
-        payload.verification_status == "verified"
-        and payload.trigger_alert_if_verified
-        and report.severity in ("high", "critical")
-    ):
-        existing_alert = (
-            db.query(EnvironmentalAlert)
-            .filter(
-                EnvironmentalAlert.report_id == report.id,
-                EnvironmentalAlert.status == "active",
-            )
-            .first()
-        )
-        if not existing_alert:
-            cat_label = CATEGORY_LABELS.get(report.category, report.category)
-            action_map = {
-                "waste_burning": "Notify municipal fire and environmental enforcement teams to inspect and extinguish open burning.",
-                "smoke": "Advise nearby residents to close windows and limit outdoor exposure until smoke dissipates.",
-                "stagnant_water": "Dispatch sanitation/vector-control personnel for safe drainage inspection.",
-                "industrial_pollution": "Alert local environmental regulatory officers for emission compliance inspection.",
-                "dust_pollution": "Require immediate dust suppression measures at the reported site.",
-            }
-            db.add(
-                EnvironmentalAlert(
-                    report_id=report.id,
-                    title=f"VERIFIED REPORT: {cat_label} in {report.location_name}",
-                    location_name=report.location_name,
-                    latitude=report.latitude,
-                    longitude=report.longitude,
-                    severity="CRITICAL" if report.severity == "critical" else "HIGH",
-                    category=report.category,
-                    explanation=f"Verified citizen report ({report.verified_by}): {report.description}",
-                    recommended_action=action_map.get(
-                        report.category,
-                        "Dispatch field inspection team and advise local residents to exercise caution.",
-                    ),
-                    status="active",
-                    source_type="citizen_report",
-                    is_simulated=report.is_simulated,
-                    demo_scenario=report.demo_scenario,
-                    detected_at=now,
-                )
-            )
+    sync_alert_for_hazard_report(
+        db,
+        report,
+        is_new_submission=False,
+        trigger_verified_alert=bool(payload.trigger_alert_if_verified),
+    )
 
     db.commit()
     db.refresh(report)
@@ -888,6 +822,7 @@ async def analyze_risk(
                 lat=payload.latitude,
                 lon=payload.longitude,
                 location_name=payload.location_name,
+                radius_km=payload.radius_km,
             )
             if telemetry.get("status") == "available":
                 persisted = persist_live_telemetry(
@@ -916,11 +851,21 @@ async def analyze_risk(
                     measurement_id = persisted.id
                     station_id = persisted.station_id
             else:
-                latest_db = (
+                recent_rows = (
                     db.query(EnvironmentalMeasurement)
                     .filter(EnvironmentalMeasurement.is_simulated.is_(False))
                     .order_by(EnvironmentalMeasurement.measured_at.desc())
-                    .first()
+                    .limit(100)
+                    .all()
+                )
+                latest_db = next(
+                    (
+                        r
+                        for r in recent_rows
+                        if haversine_km(payload.latitude, payload.longitude, r.latitude, r.longitude)
+                        <= max(25.0, payload.radius_km)
+                    ),
+                    None,
                 )
                 if not latest_db:
                     raise HTTPException(
@@ -973,6 +918,7 @@ async def analyze_risk(
         station_id=station_id,
         persist=payload.persist,
         auto_alert=payload.auto_alert,
+        radius_km=payload.radius_km,
         include_evaluation=payload.include_evaluation,
     )
     return result

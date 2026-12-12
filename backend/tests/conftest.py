@@ -21,27 +21,37 @@ os.environ["WRITE_RATE_LIMIT_PER_MINUTE"] = "2000"
 
 from app.database import Base, SessionLocal, engine  # noqa: E402
 from app.ml.pipeline import clear_bundle_cache  # noqa: E402
+from app.services.external_apis import clear_firms_cache  # noqa: E402
 from app.models import (  # noqa: E402
+    AlertPreference,
     EnvironmentalAlert,
     EnvironmentalMeasurement,
     HazardReport,
     MonitoringStation,
+    PushSubscription,
     Recommendation,
     RiskAssessment,
+    RiskPrediction,
+    UserNotification,
 )
 
 
 def reset_test_state() -> None:
     """Reset all test tables and ML artifact cache for order-independent tests."""
     clear_bundle_cache()
+    clear_firms_cache()
     if TEST_ARTIFACTS_DIR.exists():
         shutil.rmtree(TEST_ARTIFACTS_DIR, ignore_errors=True)
     TEST_ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 
     db = SessionLocal()
     try:
+        db.query(PushSubscription).delete()
+        db.query(UserNotification).delete()
         db.query(Recommendation).delete()
         db.query(EnvironmentalAlert).delete()
+        db.query(AlertPreference).delete()
+        db.query(RiskPrediction).delete()
         db.query(RiskAssessment).delete()
         db.query(HazardReport).delete()
         db.query(EnvironmentalMeasurement).delete()

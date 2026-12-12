@@ -50,28 +50,53 @@ function extractCleanError(data, statusCode) {
 async function request(path, options = {}) {
   const isFormData = options.body instanceof FormData;
   const method = String(options.method || "GET").toUpperCase();
-  const safeRetryPaths = ["/demo/scenario", "/analyze-risk", "/assistant/ask", "/aqi/cpcb"];
+  const safeRetryPaths = [
+    "/demo/scenario",
+    "/analyze-risk",
+    "/assistant/ask",
+    "/aqi/cpcb",
+    "/travel/analyze",
+  ];
   const canRetry =
     method === "GET" ||
     method === "HEAD" ||
     safeRetryPaths.some((p) => path.startsWith(p));
   const maxAttempts = canRetry ? 3 : 1;
 
-  const headers = isFormData
-    ? { ...(options.headers || {}) }
-    : { "Content-Type": "application/json", ...(options.headers || {}) };
+  const headers =
+    isFormData || options.body === undefined
+      ? { ...(options.headers || {}) }
+      : { "Content-Type": "application/json", ...(options.headers || {}) };
 
   let lastError = null;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    const timeoutId = controller ? setTimeout(() => controller.abort(), 35000) : null;
+    if (options.signal?.aborted) {
+      const abortErr = new Error("Request cancelled.");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+
+    const timeoutController = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const onExternalAbort = () => {
+      if (timeoutController) timeoutController.abort();
+    };
+    if (options.signal && timeoutController) {
+      options.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const timeoutId = timeoutController
+      ? setTimeout(() => timeoutController.abort(), 45000)
+      : null;
+
     try {
       const res = await fetch(`${API_BASE}${path}`, {
         ...options,
         headers,
-        signal: options.signal || (controller ? controller.signal : undefined),
+        signal: timeoutController ? timeoutController.signal : options.signal,
       });
       if (timeoutId) clearTimeout(timeoutId);
+      if (options.signal && onExternalAbort) {
+        options.signal.removeEventListener("abort", onExternalAbort);
+      }
 
       const contentType = res.headers.get("content-type") || "";
       const data = contentType.includes("application/json")
@@ -93,6 +118,15 @@ async function request(path, options = {}) {
       return data;
     } catch (err) {
       if (timeoutId) clearTimeout(timeoutId);
+      if (options.signal) {
+        options.signal.removeEventListener("abort", onExternalAbort);
+      }
+      // If cancelled by caller (e.g. rapid location change), rethrow immediately without retry
+      if (options.signal?.aborted) {
+        const abortErr = new Error("Request cancelled.");
+        abortErr.name = "AbortError";
+        throw abortErr;
+      }
       const isTransient =
         err?.name === "AbortError" || err instanceof TypeError;
       if (err?.name === "AbortError") {
@@ -115,14 +149,52 @@ async function request(path, options = {}) {
 }
 
 export const api = {
-  getHealth: () => request("/health"),
-  getDashboard: (params) => request(`/dashboard${buildQuery(params)}`),
-  getEnvironmentalData: (params) => request(`/environmental-data${buildQuery(params)}`),
-  getFirmsFires: (params) => request(`/firms${buildQuery(params)}`),
-  getMeasurements: (params) => request(`/measurements${buildQuery(params)}`),
-  getMonitoringStations: (params) => request(`/monitoring-stations${buildQuery(params)}`),
-  getRiskMap: (params) => request(`/risk-map${buildQuery(params)}`),
-  getAlerts: (params) => request(`/alerts${buildQuery(params)}`),
+  getHealth: (reqOpts = {}) => request("/health", reqOpts),
+  geocodeLocation: (q, limit = 6, reqOpts = {}) =>
+    request(`/location/geocode${buildQuery({ q, limit })}`, reqOpts),
+  reverseGeocode: (latitude, longitude, reqOpts = {}) =>
+    request(`/location/reverse-geocode${buildQuery({ latitude, longitude })}`, reqOpts),
+  getDashboard: (params, reqOpts = {}) =>
+    request(`/dashboard${buildQuery(params)}`, reqOpts),
+  getEnvironmentalOverview: (params, reqOpts = {}) =>
+    request(`/environmental/overview${buildQuery(params)}`, reqOpts),
+  getEnvironmentalWeather: (params, reqOpts = {}) =>
+    request(`/environmental/weather${buildQuery(params)}`, reqOpts),
+  getEnvironmentalAirQuality: (params, reqOpts = {}) =>
+    request(`/environmental/air-quality${buildQuery(params)}`, reqOpts),
+  getEnvironmentalRisk: (params, reqOpts = {}) =>
+    request(`/environmental/risk${buildQuery(params)}`, reqOpts),
+  getEnvironmentalAlerts: (params, reqOpts = {}) =>
+    request(`/environmental/alerts${buildQuery(params)}`, reqOpts),
+  getNearbyReports: (params, reqOpts = {}) =>
+    request(`/reports/nearby${buildQuery(params)}`, reqOpts),
+  getEnvironmentalData: (params, reqOpts = {}) =>
+    request(`/environmental-data${buildQuery(params)}`, reqOpts),
+  getFirmsFires: (params, reqOpts = {}) =>
+    request(`/firms${buildQuery(params)}`, reqOpts),
+  getFirmsDetections: (params, reqOpts = {}) =>
+    request(`/firms/detections${buildQuery(params)}`, reqOpts),
+  getFirmsKeyStatus: (reqOpts = {}) => request("/firms/status", reqOpts),
+  getMeasurements: (params, reqOpts = {}) =>
+    request(`/measurements${buildQuery(params)}`, reqOpts),
+  getMonitoringStations: (params, reqOpts = {}) =>
+    request(`/monitoring-stations${buildQuery(params)}`, reqOpts),
+  getRiskMap: (params, reqOpts = {}) =>
+    request(`/risk-map${buildQuery(params)}`, reqOpts),
+  getAlerts: (params, reqOpts = {}) =>
+    request(`/alerts${buildQuery(params)}`, reqOpts),
+  getAlertsSummary: (params, reqOpts = {}) =>
+    request(`/alerts/summary${buildQuery(params)}`, reqOpts),
+  getNearbyAlerts: (params, reqOpts = {}) =>
+    request(`/alerts/nearby${buildQuery(params)}`, reqOpts),
+  getAlertDetail: (id, params, reqOpts = {}) =>
+    request(`/alerts/${id}${buildQuery(params)}`, reqOpts),
+  evaluateAlerts: (body, reqOpts = {}) =>
+    request("/alerts/evaluate", {
+      method: "POST",
+      body: JSON.stringify(body),
+      ...reqOpts,
+    }),
   createAlert: (body) =>
     request("/alerts", { method: "POST", body: JSON.stringify(body) }),
   updateAlertStatus: (id, status) =>
@@ -130,7 +202,29 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ status }),
     }),
-  getReports: (params) => request(`/reports${buildQuery(params)}`),
+  getNotifications: (params, reqOpts = {}) =>
+    request(`/notifications${buildQuery(params)}`, reqOpts),
+  markNotificationRead: (id) =>
+    request(`/notifications/${id}/read`, { method: "POST" }),
+  markAllNotificationsRead: (params) =>
+    request(`/notifications/read-all${buildQuery(params)}`, { method: "POST" }),
+  getAlertPreferences: (params, reqOpts = {}) =>
+    request(`/alert-preferences${buildQuery(params)}`, reqOpts),
+  updateAlertPreferences: (body, params) =>
+    request(`/alert-preferences${buildQuery(params)}`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  getPushStatus: (params, reqOpts = {}) =>
+    request(`/push/status${buildQuery(params)}`, reqOpts),
+  subscribePush: (body) =>
+    request("/push/subscribe", { method: "POST", body: JSON.stringify(body) }),
+  unsubscribePush: (body) =>
+    request("/push/unsubscribe", { method: "POST", body: JSON.stringify(body) }),
+  sendTestPush: (body = {}) =>
+    request("/push/test", { method: "POST", body: JSON.stringify(body) }),
+  getReports: (params, reqOpts = {}) =>
+    request(`/reports${buildQuery(params)}`, reqOpts),
   createReport: (payload) => {
     const body = payload instanceof FormData ? payload : JSON.stringify(payload);
     return request("/reports", { method: "POST", body });
@@ -160,4 +254,22 @@ export const api = {
   switchDemoScenario: (body) =>
     request("/demo/scenario", { method: "POST", body: JSON.stringify(body) }),
   getRecommendations: (params) => request(`/recommendations${buildQuery(params)}`),
+  getTravelRoute: (params, reqOpts = {}) =>
+    request(`/travel/route${buildQuery(params)}`, reqOpts),
+  getTravelAirQuality: (params, reqOpts = {}) =>
+    request(`/travel/air-quality${buildQuery(params)}`, reqOpts),
+  getTravelNearbyStations: (params, reqOpts = {}) =>
+    request(`/travel/nearby-stations${buildQuery(params)}`, reqOpts),
+  analyzeTravelRisk: (body, reqOpts = {}) =>
+    request("/travel/analyze", {
+      method: "POST",
+      body: JSON.stringify(body),
+      ...reqOpts,
+    }),
+  getPredictiveRisk: (params, reqOpts = {}) =>
+    request(`/predictive-risk${buildQuery(params)}`, reqOpts),
+  getPredictiveComparison: (params, reqOpts = {}) =>
+    request(`/predictive-risk/comparison${buildQuery(params)}`, reqOpts),
+  getPredictiveHistory: (params, reqOpts = {}) =>
+    request(`/predictive-risk/history${buildQuery(params)}`, reqOpts),
 };

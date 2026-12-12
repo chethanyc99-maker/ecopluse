@@ -141,7 +141,7 @@ CPCB_BREAKPOINTS: Dict[str, Dict[str, Any]] = {
 CPCB_CATEGORIES: List[Tuple[float, float, str, str]] = [
     (0.0, 50.0, "Good", "Minimal health impact"),
     (50.0, 100.0, "Satisfactory", "Minor breathing discomfort to sensitive people"),
-    (100.0, 200.0, "Moderately Polluted", "Breathing discomfort to people with lung/heart disease"),
+    (100.0, 200.0, "Moderate", "Breathing discomfort to people with lung/heart disease"),
     (200.0, 300.0, "Poor", "Breathing discomfort to most people on prolonged exposure"),
     (300.0, 400.0, "Very Poor", "Respiratory illness on prolonged exposure"),
     (400.0, 500.0, "Severe", "Affects healthy people and seriously impacts existing patients"),

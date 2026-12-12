@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="gp-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#071512" />
+      <stop offset="100%" stop-color="#10231E" />
+    </linearGradient>
+    <linearGradient id="gp-leaf" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#18C995" />
+      <stop offset="100%" stop-color="#36BFC4" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#gp-bg)" />
+  <circle cx="256" cy="256" r="196" fill="none" stroke="#18C995" stroke-opacity="0.28" stroke-width="10" />
+  <circle cx="256" cy="256" r="144" fill="none" stroke="#36BFC4" stroke-opacity="0.35" stroke-width="6" />
+  <path d="M356 156c-96 8-168 62-186 146 58-24 106-66 138-114-14 48-52 94-112 128 30 22 76 26 116 4 46-26 68-86 44-164z" fill="url(#gp-leaf)" />
+  <path d="M120 356h64l24-44 36 82 32-54h116" fill="none" stroke="#E8F5EF" stroke-width="18" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

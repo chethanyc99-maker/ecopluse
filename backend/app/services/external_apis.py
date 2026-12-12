@@ -13,6 +13,7 @@ Never fabricates live measurements when an API is unconfigured, rate-limited, or
 import asyncio
 import csv
 import io
+import math
 import os
 import re
 import time
@@ -30,8 +31,10 @@ from .data_quality import (
     compute_freshness_status,
     evaluate_environmental_data_quality,
 )
+from .geo_service import compute_bounding_box, is_coordinates_in_india
 
 _CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_FIRMS_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
 WMO_WEATHER_LABELS: Dict[int, str] = {
     0: "Clear sky",
@@ -171,7 +174,10 @@ def _redact_secrets(text: str) -> str:
         os.getenv("NASA_FIRMS_MAP_KEY", ""),
         settings.openaq_api_key,
         settings.data_gov_in_api_key,
+        settings.google_routes_api_key,
+        os.getenv("GOOGLE_ROUTES_API_KEY", ""),
         settings.gemini_api_key,
+        settings.openai_api_key,
     ):
         token = _resolve_firms_map_key(secret) if secret == settings.nasa_firms_map_key else (secret or "").strip()
         if len(token) >= 6:
@@ -181,6 +187,12 @@ def _redact_secrets(text: str) -> str:
             cleaned = cleaned.replace(raw_tok, "[REDACTED]")
     cleaned = re.sub(
         r"(firms\.modaps\.eosdis\.nasa\.gov/api/(?:area|country)/(?:csv|json)/)[^/\s'\"?]+",
+        r"\1[REDACTED]",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"(MAP_KEY=)[^&\s'\"]+",
         r"\1[REDACTED]",
         cleaned,
         flags=re.IGNORECASE,
@@ -486,15 +498,18 @@ async def _fetch_open_meteo_air_quality(
 
 
 async def _fetch_openaq_stations(
-    client: httpx.AsyncClient, lat: float, lon: float
+    client: httpx.AsyncClient, lat: float, lon: float, radius_km: float = 10.0
 ) -> Dict[str, Any]:
     settings = get_settings()
+    openaq_radius_km = min(25.0, max(2.0, float(radius_km or 10.0)))
+    radius_m = int(openaq_radius_km * 1000)
     if not settings.openaq_api_key:
         return {
             "status": "unconfigured",
             "provider": "OpenAQ v3 API",
             "observation_type": "station_observation",
             "is_simulated": False,
+            "query_radius_km": openaq_radius_km,
             "stations": [],
             "message": (
                 "OPENAQ_API_KEY is not configured. Add a free OpenAQ v3 key to .env "
@@ -508,7 +523,7 @@ async def _fetch_openaq_stations(
     loc_url = f"{settings.openaq_base_url.rstrip('/')}/locations"
     params = {
         "coordinates": f"{round(lat, 4)},{round(lon, 4)}",
-        "radius": 25000,
+        "radius": radius_m,
         "limit": 6,
     }
     try:
@@ -522,8 +537,9 @@ async def _fetch_openaq_stations(
                 "provider": "OpenAQ v3 API",
                 "observation_type": "station_observation",
                 "is_simulated": False,
+                "query_radius_km": openaq_radius_km,
                 "stations": [],
-                "message": "No OpenAQ monitoring stations found within 25 km of the selected coordinates.",
+                "message": f"No OpenAQ monitoring stations found within {openaq_radius_km:.0f} km of the selected coordinates.",
                 "error": None,
             }
 
@@ -633,10 +649,20 @@ async def _fetch_openaq_stations(
 
 
 async def _fetch_cpcb_stations(
-    client: httpx.AsyncClient, lat: float, lon: float, location_name: str
+    client: httpx.AsyncClient, lat: float, lon: float, location_name: str, radius_km: float = 10.0
 ) -> Dict[str, Any]:
-    """Fetch official CPCB India station observations via data.gov.in OGD API when configured."""
+    """Fetch official CPCB India station observations via data.gov.in OGD API when in India & configured."""
     settings = get_settings()
+    if not is_coordinates_in_india(lat, lon):
+        return {
+            "status": "outside_region",
+            "provider": "CPCB CAAQMS via data.gov.in",
+            "observation_type": "station_observation",
+            "is_simulated": False,
+            "stations": [],
+            "message": "Selected location is outside India; CPCB national stations cover India only.",
+            "error": None,
+        }
     if not settings.data_gov_in_api_key:
         return {
             "status": "unconfigured",
@@ -694,7 +720,7 @@ async def _fetch_cpcb_stations(
             except (TypeError, ValueError):
                 continue
             dist = haversine_km(lat, lon, st_lat, st_lon)
-            if dist > 60.0:
+            if dist > max(30.0, float(radius_km or 10.0)):
                 continue
 
             st_name = str(rec.get("station") or "CPCB Station").strip()
@@ -773,29 +799,160 @@ async def _fetch_cpcb_stations(
         }
 
 
+def clear_firms_cache() -> None:
+    """Clear cached NASA FIRMS area query results."""
+    _FIRMS_CACHE.clear()
+
+
+def parse_bbox_string(bbox_str: str) -> Tuple[float, float, float, float]:
+    """Parse 'west,south,east,north' bounding box string and validate finite geographic bounds."""
+    parts = [p.strip() for p in str(bbox_str or "").split(",") if p.strip()]
+    if len(parts) != 4:
+        raise ValueError("Bounding box must contain 4 comma-separated numbers: west,south,east,north.")
+    west, south, east, north = (float(p) for p in parts)
+    if not all(math.isfinite(v) for v in (west, south, east, north)):
+        raise ValueError("Bounding box coordinates must be finite numbers.")
+    if west < -180.0 or east > 180.0 or south < -90.0 or north > 90.0:
+        raise ValueError("Bounding box coordinates exceed valid WGS84 latitude/longitude bounds.")
+    if west >= east or south >= north:
+        raise ValueError("Invalid bounding box: ensure west < east and south < north.")
+    return round(west, 4), round(south, 4), round(east, 4), round(north, 4)
+
+
+async def check_nasa_firms_mapkey_status(
+    client: Optional[httpx.AsyncClient] = None,
+) -> Dict[str, Any]:
+    """Verify NASA_FIRMS_MAP_KEY using official NASA FIRMS mapkey_status endpoint (never returns key)."""
+    settings = get_settings()
+    api_key = _resolve_firms_map_key(
+        settings.nasa_firms_map_key or os.getenv("NASA_FIRMS_MAP_KEY", "")
+    )
+    if not api_key:
+        return {
+            "status": "unconfigured",
+            "configured": False,
+            "valid": False,
+            "provider": "NASA FIRMS mapkey_status",
+            "transaction_limit": None,
+            "current_transactions": None,
+            "transaction_interval": None,
+            "message": "NASA_FIRMS_MAP_KEY is not configured in backend/.env.",
+            "error": None,
+        }
+
+    url = "https://firms.modaps.eosdis.nasa.gov/mapserver/mapkey_status/"
+    params = {"MAP_KEY": api_key}
+    own_client = client is None
+    active_client = client or httpx.AsyncClient(
+        timeout=httpx.Timeout(10.0, connect=5.0),
+        headers={"User-Agent": "EcoPulse-Environmental-Monitor/1.0"},
+    )
+    try:
+        resp = await _get_with_retry(active_client, url, params=params)
+        resp.raise_for_status()
+        text = resp.text.strip()
+        lower_text = text.lower()
+        if any(tok in lower_text for tok in ("exceeded", "rate limit", "too many")):
+            return {
+                "status": "rate_limited",
+                "configured": True,
+                "valid": False,
+                "provider": "NASA FIRMS mapkey_status",
+                "transaction_limit": None,
+                "current_transactions": None,
+                "transaction_interval": None,
+                "message": "NASA FIRMS transaction limit exceeded.",
+                "error": _redact_secrets(text[:160]),
+            }
+        try:
+            payload = resp.json()
+        except ValueError:
+            payload = None
+
+        if isinstance(payload, dict) and payload.get("transaction_limit") is not None:
+            return {
+                "status": "valid",
+                "configured": True,
+                "valid": True,
+                "provider": "NASA FIRMS mapkey_status",
+                "transaction_limit": payload.get("transaction_limit"),
+                "current_transactions": payload.get("current_transactions"),
+                "transaction_interval": payload.get("transaction_interval"),
+                "message": "NASA FIRMS MAP_KEY verified via official mapkey_status endpoint.",
+                "error": None,
+            }
+
+        err_msg = (
+            payload.get("error") or payload.get("message")
+            if isinstance(payload, dict)
+            else text
+        ) or "Invalid MAP_KEY"
+        is_auth = "invalid" in str(err_msg).lower() or "map_key" in str(err_msg).lower() or "key" in str(err_msg).lower()
+        return {
+            "status": "auth_error" if is_auth else "unavailable",
+            "configured": True,
+            "valid": False,
+            "provider": "NASA FIRMS mapkey_status",
+            "transaction_limit": None,
+            "current_transactions": None,
+            "transaction_interval": None,
+            "message": (
+                "NASA FIRMS rejected NASA_FIRMS_MAP_KEY."
+                if is_auth
+                else "Unable to validate MAP_KEY via NASA FIRMS."
+            ),
+            "error": _redact_secrets(str(err_msg)[:160]),
+        }
+    except Exception as exc:
+        st_code, err_msg = _classify_http_error("NASA FIRMS mapkey_status", exc)
+        return {
+            "status": st_code,
+            "configured": True,
+            "valid": False,
+            "provider": "NASA FIRMS mapkey_status",
+            "transaction_limit": None,
+            "current_transactions": None,
+            "transaction_interval": None,
+            "message": "NASA FIRMS key status endpoint request failed.",
+            "error": err_msg,
+        }
+    finally:
+        if own_client:
+            await active_client.aclose()
+
+
 async def fetch_nasa_firms_fires(
-    lat: float,
-    lon: float,
+    lat: Optional[float] = None,
+    lon: Optional[float] = None,
     west: Optional[float] = None,
     south: Optional[float] = None,
     east: Optional[float] = None,
     north: Optional[float] = None,
     day_range: int = 2,
+    source: Optional[str] = None,
+    radius_km: Optional[float] = None,
+    force_refresh: bool = False,
 ) -> Dict[str, Any]:
-    """Standalone helper for querying NASA FIRMS active fire hotspots for a point or bounding box."""
+    """Standalone helper for querying NASA FIRMS active fire hotspots for a point, radius, or bbox."""
+    settings = get_settings()
+    target_lat = lat if lat is not None else settings.default_latitude
+    target_lon = lon if lon is not None else settings.default_longitude
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(12.0, connect=6.0),
         headers={"User-Agent": "EcoPulse-Environmental-Monitor/1.0"},
     ) as client:
         return await _fetch_nasa_firms_fires(
             client=client,
-            lat=lat,
-            lon=lon,
+            lat=target_lat,
+            lon=target_lon,
             west=west,
             south=south,
             east=east,
             north=north,
             day_range=day_range,
+            source=source,
+            radius_km=radius_km,
+            force_refresh=force_refresh,
         )
 
 
@@ -812,6 +969,67 @@ def _format_confidence_label(raw_conf: str) -> str:
     return norm or "nominal"
 
 
+def _parse_optional_finite_float(raw: Any) -> Optional[float]:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    try:
+        val = float(cleaned)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _firms_diagnostic_defaults(
+    *,
+    status: str,
+    configured: bool,
+    chosen_source: str,
+    bbox_payload: Optional[Dict[str, Any]],
+    clamped_days: int,
+    fetched_at: str,
+    message: str,
+    error: Optional[str] = None,
+    http_status: Optional[int] = None,
+    content_type: Optional[str] = None,
+    response_size_bytes: int = 0,
+    csv_header: Optional[str] = None,
+    available_columns: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    return {
+        "status": status,
+        "configured": configured,
+        "cached": False,
+        "provider": f"NASA FIRMS ({chosen_source})" if chosen_source else "NASA FIRMS",
+        "source": chosen_source,
+        "observation_type": "satellite_detection",
+        "observation_label": "NASA Satellite Thermal Anomaly Observation (Not a Confirmed Fire)",
+        "is_simulated": False,
+        "bbox": bbox_payload,
+        "query_bbox": bbox_payload["string"] if bbox_payload else None,
+        "day_range": clamped_days,
+        "requested_days": clamped_days,
+        "fetched_at": fetched_at,
+        "data_timestamp": None,
+        "http_status": http_status,
+        "content_type": content_type,
+        "response_size_bytes": response_size_bytes,
+        "csv_header": csv_header,
+        "available_columns": available_columns or [],
+        "parsed_records_count": 0,
+        "filtered_out_count": 0,
+        "limitations": _FIRMS_LIMITATIONS_NOTE,
+        "fires": [],
+        "detections": [],
+        "count": 0,
+        "records_count": 0,
+        "message": message,
+        "error": error,
+    }
+
+
 async def _fetch_nasa_firms_fires(
     client: httpx.AsyncClient,
     lat: float,
@@ -821,234 +1039,345 @@ async def _fetch_nasa_firms_fires(
     east: Optional[float] = None,
     north: Optional[float] = None,
     day_range: int = 2,
+    source: Optional[str] = None,
+    radius_km: Optional[float] = None,
+    force_refresh: bool = False,
 ) -> Dict[str, Any]:
     """Fetch NASA FIRMS active fire hotspots via official area CSV endpoint when configured."""
     settings = get_settings()
-    explicit_bbox = all(v is not None for v in (west, south, east, north))
-    box_west = round(max(-180.0, float(west) if explicit_bbox else lon - 0.45), 4)
-    box_south = round(max(-90.0, float(south) if explicit_bbox else lat - 0.45), 4)
-    box_east = round(min(180.0, float(east) if explicit_bbox else lon + 0.45), 4)
-    box_north = round(min(90.0, float(north) if explicit_bbox else lat + 0.45), 4)
+    fetched_iso = to_iso_utc(utc_now()) or ""
+    chosen_source = (source or settings.nasa_firms_source or "VIIRS_NOAA20_NRT").strip()
     clamped_days = max(1, min(5, int(day_range or 2)))
+    if not re.match(r"^[A-Za-z0-9_]{3,40}$", chosen_source):
+        return _firms_diagnostic_defaults(
+            status="unavailable",
+            configured=is_nasa_firms_configured(),
+            chosen_source=chosen_source,
+            bbox_payload=None,
+            clamped_days=clamped_days,
+            fetched_at=fetched_iso,
+            message="Invalid FIRMS dataset source identifier.",
+            error="Unsupported FIRMS source parameter.",
+        )
+
+    explicit_bbox = all(v is not None for v in (west, south, east, north))
+    if explicit_bbox:
+        box_west = round(max(-180.0, float(west)), 4)
+        box_south = round(max(-90.0, float(south)), 4)
+        box_east = round(min(180.0, float(east)), 4)
+        box_north = round(min(90.0, float(north)), 4)
+        eff_radius_km = radius_km
+    elif radius_km is not None:
+        geo_area = compute_bounding_box(lat, lon, float(radius_km))
+        box_west = geo_area["west"]
+        box_south = geo_area["south"]
+        box_east = geo_area["east"]
+        box_north = geo_area["north"]
+        eff_radius_km = float(radius_km)
+    else:
+        box_west = round(max(-180.0, lon - 0.45), 4)
+        box_south = round(max(-90.0, lat - 0.45), 4)
+        box_east = round(min(180.0, lon + 0.45), 4)
+        box_north = round(min(90.0, lat + 0.45), 4)
+        eff_radius_km = None
 
     bbox_payload = {
         "west": box_west,
         "south": box_south,
         "east": box_east,
         "north": box_north,
+        "string": f"{box_west},{box_south},{box_east},{box_north}",
     }
-    if box_west >= box_east or box_south >= box_north:
-        return {
-            "status": "unavailable",
-            "configured": is_nasa_firms_configured(),
-            "provider": f"NASA FIRMS ({settings.nasa_firms_source})",
-            "source": settings.nasa_firms_source,
-            "observation_type": "satellite_detection",
-            "is_simulated": False,
-            "bbox": bbox_payload,
-            "day_range": clamped_days,
-            "limitations": _FIRMS_LIMITATIONS_NOTE,
-            "fires": [],
-            "count": 0,
-            "message": "Invalid bounding box coordinates (require west < east and south < north).",
-            "error": "Invalid geographic bounding box.",
-        }
+    if (
+        not all(math.isfinite(v) for v in (box_west, box_south, box_east, box_north))
+        or box_west >= box_east
+        or box_south >= box_north
+    ):
+        return _firms_diagnostic_defaults(
+            status="unavailable",
+            configured=is_nasa_firms_configured(),
+            chosen_source=chosen_source,
+            bbox_payload=bbox_payload,
+            clamped_days=clamped_days,
+            fetched_at=fetched_iso,
+            message="Invalid bounding box coordinates (require west < east and south < north).",
+            error="Invalid geographic bounding box.",
+        )
 
     api_key = _resolve_firms_map_key(
         settings.nasa_firms_map_key or os.getenv("NASA_FIRMS_MAP_KEY", "")
     )
     if not api_key:
-        return {
-            "status": "unconfigured",
-            "configured": False,
-            "provider": f"NASA FIRMS ({settings.nasa_firms_source})",
-            "source": settings.nasa_firms_source,
-            "observation_type": "satellite_detection",
-            "is_simulated": False,
-            "bbox": bbox_payload,
-            "day_range": clamped_days,
-            "limitations": _FIRMS_LIMITATIONS_NOTE,
-            "fires": [],
-            "count": 0,
-            "message": (
+        return _firms_diagnostic_defaults(
+            status="unconfigured",
+            configured=False,
+            chosen_source=chosen_source,
+            bbox_payload=bbox_payload,
+            clamped_days=clamped_days,
+            fetched_at=fetched_iso,
+            message=(
                 "NASA_FIRMS_MAP_KEY is not configured. Add your FIRMS MAP_KEY to "
                 "backend/.env (kept out of version control and frontend code) and restart the backend."
             ),
-            "error": None,
-        }
+            error=None,
+        )
+
+    cache_key = f"{chosen_source}:{box_west},{box_south},{box_east},{box_north}:{clamped_days}"
+    is_mock_transport = isinstance(getattr(client, "_transport", None), httpx.MockTransport)
+    now_mono = time.monotonic()
+    if not force_refresh and not is_mock_transport and cache_key in _FIRMS_CACHE:
+        cached_at, cached_payload = _FIRMS_CACHE[cache_key]
+        if (cached_payload.get("count") or 0) > 0 and (
+            now_mono - cached_at < max(15, settings.firms_cache_ttl_seconds)
+        ):
+            return {**cached_payload, "cached": True}
 
     center_lat = (box_south + box_north) / 2.0 if explicit_bbox else lat
     center_lon = (box_west + box_east) / 2.0 if explicit_bbox else lon
     url = (
         f"https://firms.modaps.eosdis.nasa.gov/api/area/csv/"
-        f"{api_key}/{settings.nasa_firms_source}/{box_west},{box_south},{box_east},{box_north}/{clamped_days}"
+        f"{api_key}/{chosen_source}/{box_west},{box_south},{box_east},{box_north}/{clamped_days}"
     )
     try:
         resp = await _get_with_retry(client, url)
-        resp.raise_for_status()
-        text = resp.text.strip()
+        http_status = resp.status_code
+        content_type = resp.headers.get("content-type")
+        raw_body = resp.text or ""
+        resp_size = len(raw_body.encode("utf-8", errors="ignore"))
+
+        text = raw_body.lstrip("\ufeff").strip()
         lower_text = text.lower()
         if any(
             token in lower_text
             for token in ("exceeded", "rate limit", "too many requests", "transaction limit")
-        ):
-            return {
-                "status": "rate_limited",
-                "configured": True,
-                "provider": f"NASA FIRMS ({settings.nasa_firms_source})",
-                "source": settings.nasa_firms_source,
-                "observation_type": "satellite_detection",
-                "is_simulated": False,
-                "bbox": bbox_payload,
-                "day_range": clamped_days,
-                "limitations": _FIRMS_LIMITATIONS_NOTE,
-                "fires": [],
-                "count": 0,
-                "message": "NASA FIRMS transaction or rate limit reached. Retry in a few minutes.",
-                "error": _redact_secrets(text[:160]),
-            }
-        if not text:
-            return {
-                "status": "unavailable",
-                "configured": True,
-                "provider": f"NASA FIRMS ({settings.nasa_firms_source})",
-                "source": settings.nasa_firms_source,
-                "observation_type": "satellite_detection",
-                "is_simulated": False,
-                "bbox": bbox_payload,
-                "day_range": clamped_days,
-                "limitations": _FIRMS_LIMITATIONS_NOTE,
-                "fires": [],
-                "count": 0,
-                "message": "NASA FIRMS returned an empty response.",
-                "error": "Empty FIRMS response",
-            }
-        if (
+        ) or http_status == 429:
+            return _firms_diagnostic_defaults(
+                status="rate_limited",
+                configured=True,
+                chosen_source=chosen_source,
+                bbox_payload=bbox_payload,
+                clamped_days=clamped_days,
+                fetched_at=fetched_iso,
+                message="NASA FIRMS transaction or rate limit reached. Retry in a few minutes.",
+                error=_redact_secrets(text[:160]) or f"HTTP {http_status}",
+                http_status=http_status,
+                content_type=content_type,
+                response_size_bytes=resp_size,
+            )
+
+        if http_status in (401, 403) or (
             lower_text.startswith("invalid")
             or "invalid map_key" in lower_text
             or "invalid api" in lower_text
             or "not authorized" in lower_text
         ):
-            is_key_err = any(k in lower_text for k in ("map_key", "key", "auth", "api"))
-            return {
-                "status": "auth_error" if is_key_err else "unavailable",
-                "configured": True,
-                "provider": f"NASA FIRMS ({settings.nasa_firms_source})",
-                "source": settings.nasa_firms_source,
-                "observation_type": "satellite_detection",
-                "is_simulated": False,
-                "bbox": bbox_payload,
-                "day_range": clamped_days,
-                "limitations": _FIRMS_LIMITATIONS_NOTE,
-                "fires": [],
-                "count": 0,
-                "message": (
+            is_key_err = http_status in (401, 403) or any(
+                k in lower_text for k in ("map_key", "key", "auth", "api")
+            )
+            return _firms_diagnostic_defaults(
+                status="auth_error" if is_key_err else "unavailable",
+                configured=True,
+                chosen_source=chosen_source,
+                bbox_payload=bbox_payload,
+                clamped_days=clamped_days,
+                fetched_at=fetched_iso,
+                message=(
                     "NASA FIRMS rejected NASA_FIRMS_MAP_KEY. Verify your 32-character MAP_KEY in backend/.env."
                     if is_key_err
                     else "NASA FIRMS rejected the area query parameters."
                 ),
-                "error": _redact_secrets(text[:160]),
-            }
+                error=_redact_secrets(text[:160]) or f"HTTP {http_status}",
+                http_status=http_status,
+                content_type=content_type,
+                response_size_bytes=resp_size,
+            )
 
-        header_line = text.splitlines()[0].lower()
-        if "latitude" not in header_line or "longitude" not in header_line:
-            return {
-                "status": "unavailable",
-                "configured": True,
-                "provider": f"NASA FIRMS ({settings.nasa_firms_source})",
-                "source": settings.nasa_firms_source,
-                "observation_type": "satellite_detection",
-                "is_simulated": False,
-                "bbox": bbox_payload,
-                "day_range": clamped_days,
-                "limitations": _FIRMS_LIMITATIONS_NOTE,
-                "fires": [],
-                "count": 0,
-                "message": "NASA FIRMS returned a non-CSV payload.",
-                "error": _redact_secrets(text[:160]),
-            }
+        resp.raise_for_status()
+
+        if not text:
+            return _firms_diagnostic_defaults(
+                status="unavailable",
+                configured=True,
+                chosen_source=chosen_source,
+                bbox_payload=bbox_payload,
+                clamped_days=clamped_days,
+                fetched_at=fetched_iso,
+                message="NASA FIRMS returned an empty response.",
+                error="Empty FIRMS response",
+                http_status=http_status,
+                content_type=content_type,
+                response_size_bytes=resp_size,
+            )
+
+        lines = text.splitlines()
+        header_raw = lines[0].lstrip("\ufeff").strip() if lines else ""
+        header_lower = header_raw.lower()
+        if "latitude" not in header_lower or "longitude" not in header_lower:
+            return _firms_diagnostic_defaults(
+                status="unavailable",
+                configured=True,
+                chosen_source=chosen_source,
+                bbox_payload=bbox_payload,
+                clamped_days=clamped_days,
+                fetched_at=fetched_iso,
+                message="NASA FIRMS returned a non-CSV payload.",
+                error=_redact_secrets(text[:160]),
+                http_status=http_status,
+                content_type=content_type,
+                response_size_bytes=resp_size,
+                csv_header=header_raw[:180],
+            )
 
         reader = csv.DictReader(io.StringIO(text))
+        if reader.fieldnames:
+            reader.fieldnames = [
+                str(col).lstrip("\ufeff").strip().lower() for col in reader.fieldnames
+            ]
+        available_cols = [c for c in (reader.fieldnames or []) if c]
+
         fires: List[Dict[str, Any]] = []
+        parsed_rows = 0
+        filtered_out = 0
+        latest_ts: Optional[str] = None
         for idx, row in enumerate(reader):
-            try:
-                f_lat = float(row.get("latitude", ""))
-                f_lon = float(row.get("longitude", ""))
-            except ValueError:
+            parsed_rows += 1
+            f_lat = _parse_optional_finite_float(row.get("latitude"))
+            f_lon = _parse_optional_finite_float(row.get("longitude"))
+            if (
+                f_lat is None
+                or f_lon is None
+                or f_lat < -90.0
+                or f_lat > 90.0
+                or f_lon < -180.0
+                or f_lon > 180.0
+            ):
+                filtered_out += 1
+                continue
+            # Strictly filter detections to the requested bounding box
+            if not (box_south <= f_lat <= box_north and box_west <= f_lon <= box_east):
+                filtered_out += 1
                 continue
             dist = haversine_km(center_lat, center_lon, f_lat, f_lon)
-            if not explicit_bbox and dist > 55.0:
+            if not explicit_bbox and eff_radius_km is None and dist > 55.0:
+                filtered_out += 1
                 continue
+
             acq_date = str(row.get("acq_date") or "").strip()
-            acq_time_raw = str(row.get("acq_time") or "0000").strip()
-            acq_time = acq_time_raw.zfill(4) if acq_time_raw.isdigit() else "0000"
-            ts_str = f"{acq_date}T{acq_time[:2]}:{acq_time[2:]}:00Z" if acq_date else None
-            try:
-                frp_val = float(row["frp"]) if row.get("frp") not in (None, "") else None
-            except ValueError:
-                frp_val = None
-            try:
-                bright = float(row["bright_ti4"]) if row.get("bright_ti4") not in (None, "") else None
-            except ValueError:
-                bright = None
-            conf = str(row.get("confidence") or "n").lower()
+            acq_time_raw = str(row.get("acq_time") or "").strip()
+            acq_time_clean = acq_time_raw.zfill(4) if acq_time_raw.isdigit() else (acq_time_raw or None)
+            ts_str = (
+                f"{acq_date}T{acq_time_clean[:2]}:{acq_time_clean[2:4]}:00Z"
+                if acq_date and acq_time_clean and acq_time_clean.isdigit() and len(acq_time_clean) >= 4
+                else (f"{acq_date}T00:00:00Z" if acq_date else None)
+            )
+            if ts_str and (latest_ts is None or ts_str > latest_ts):
+                latest_ts = ts_str
+
+            frp_val = _parse_optional_finite_float(row.get("frp"))
+            bright_ti4_val = _parse_optional_finite_float(row.get("bright_ti4"))
+            bright_ti5_val = _parse_optional_finite_float(row.get("bright_ti5"))
+            scan_val = _parse_optional_finite_float(row.get("scan"))
+            track_val = _parse_optional_finite_float(row.get("track"))
+
+            conf_raw = str(row.get("confidence") or "").strip().lower()
+            conf = conf_raw or "n"
+            ver_raw = str(row.get("version") or "").strip()
+            dn_raw = str(row.get("daynight") or "").strip()
+            sat_raw = str(row.get("satellite") or "").strip()
+            inst_raw = str(row.get("instrument") or "").strip()
+
+            default_inst = "MODIS" if "MODIS" in chosen_source.upper() else "VIIRS"
+            default_sat = (
+                "Terra/Aqua"
+                if "MODIS" in chosen_source.upper()
+                else chosen_source.replace("_NRT", "").replace("VIIRS_", "")
+            )
+
             fires.append(
                 {
-                    "id": f"firms-{idx}-{round(f_lat, 4)}-{round(f_lon, 4)}",
+                    "id": f"firms-{chosen_source}-{idx}-{round(f_lat, 4)}-{round(f_lon, 4)}",
                     "latitude": f_lat,
                     "longitude": f_lon,
                     "distance_km": dist,
-                    "bright_ti4_k": bright,
+                    "bright_ti4": bright_ti4_val,
+                    "bright_ti4_k": bright_ti4_val,
+                    "bright_ti5": bright_ti5_val,
+                    "scan": scan_val,
+                    "track": track_val,
+                    "frp": frp_val,
                     "frp_mw": frp_val,
                     "confidence": conf,
                     "confidence_label": _format_confidence_label(conf),
-                    "satellite": row.get("satellite") or "Suomi-NPP",
-                    "instrument": row.get("instrument") or "VIIRS",
-                    "daynight": row.get("daynight"),
+                    "satellite": sat_raw or default_sat,
+                    "instrument": inst_raw or default_inst,
+                    "version": ver_raw or None,
+                    "daynight": dn_raw or None,
                     "acq_date": acq_date or None,
-                    "acq_time_utc": f"{acq_time[:2]}:{acq_time[2:]}" if acq_date else None,
+                    "acq_time": acq_time_clean,
+                    "acq_time_utc": (
+                        f"{acq_time_clean[:2]}:{acq_time_clean[2:4]}"
+                        if acq_time_clean and acq_time_clean.isdigit() and len(acq_time_clean) >= 4
+                        else None
+                    ),
                     "detected_at": ts_str,
                     "acquired_at": ts_str,
                     "observation_type": "satellite_detection",
+                    "observation_label": "NASA Satellite Thermal Anomaly Observation (Not a Confirmed Fire)",
                     "is_simulated": False,
                 }
             )
         fires.sort(key=lambda f: f["distance_km"])
         window_hours = clamped_days * 24
-        return {
+        sliced = fires[:150]
+        result = {
             "status": "available",
             "configured": True,
-            "provider": f"NASA FIRMS ({settings.nasa_firms_source})",
-            "source": settings.nasa_firms_source,
+            "cached": False,
+            "provider": f"NASA FIRMS ({chosen_source})",
+            "source": chosen_source,
             "observation_type": "satellite_detection",
+            "observation_label": "NASA Satellite Thermal Anomaly Observation (Not a Confirmed Fire)",
             "is_simulated": False,
             "bbox": bbox_payload,
+            "query_bbox": bbox_payload["string"],
+            "radius_km": eff_radius_km,
             "day_range": clamped_days,
+            "requested_days": clamped_days,
+            "fetched_at": fetched_iso,
+            "data_timestamp": latest_ts,
+            "http_status": http_status,
+            "content_type": content_type,
+            "response_size_bytes": resp_size,
+            "csv_header": header_raw[:180],
+            "available_columns": available_cols,
+            "parsed_records_count": parsed_rows,
+            "filtered_out_count": filtered_out,
             "limitations": _FIRMS_LIMITATIONS_NOTE,
-            "fires": fires[:50],
+            "fires": sliced,
+            "detections": sliced,
             "count": len(fires),
+            "records_count": len(fires),
             "message": (
-                f"Detected {len(fires)} active satellite thermal hotspot(s) in bounding box over last {window_hours}h."
+                f"Detected {len(fires)} NASA satellite thermal anomaly hotspot(s) in bounding box over last {window_hours}h."
                 if fires
-                else f"No active satellite fire detections in bounding box over last {window_hours}h."
+                else "No satellite thermal anomalies were returned for this area and time period."
             ),
             "error": None,
         }
+        # Only cache non-empty detections so empty responses do not block fresh re-checks.
+        if not is_mock_transport and len(fires) > 0:
+            _FIRMS_CACHE[cache_key] = (now_mono, result)
+        return result
     except Exception as exc:
         st_code, err_msg = _classify_http_error("NASA FIRMS", exc)
-        return {
-            "status": st_code,
-            "configured": True,
-            "provider": f"NASA FIRMS ({settings.nasa_firms_source})",
-            "source": settings.nasa_firms_source,
-            "observation_type": "satellite_detection",
-            "is_simulated": False,
-            "bbox": bbox_payload,
-            "day_range": clamped_days,
-            "limitations": _FIRMS_LIMITATIONS_NOTE,
-            "fires": [],
-            "count": 0,
-            "message": (
+        return _firms_diagnostic_defaults(
+            status=st_code,
+            configured=True,
+            chosen_source=chosen_source,
+            bbox_payload=bbox_payload,
+            clamped_days=clamped_days,
+            fetched_at=fetched_iso,
+            message=(
                 "NASA FIRMS rate limit reached."
                 if st_code == "rate_limited"
                 else (
@@ -1057,8 +1386,8 @@ async def _fetch_nasa_firms_fires(
                     else "NASA FIRMS fire detection service unavailable."
                 )
             ),
-            "error": err_msg,
-        }
+            error=err_msg,
+        )
 
 
 def assess_data_quality_and_freshness(
@@ -1329,10 +1658,14 @@ async def fetch_live_environmental_data(
     lon: float,
     location_name: str,
     force_refresh: bool = False,
+    radius_km: float = 10.0,
 ) -> Dict[str, Any]:
     """Fetch live weather, air quality, OpenAQ v3, CPCB (data.gov.in), and NASA FIRMS feeds."""
     settings = get_settings()
-    cache_key = f"{round(lat, 3)}:{round(lon, 3)}:{location_name.lower().strip()}"
+    eff_radius = max(1.0, min(250.0, float(radius_km or 10.0)))
+    geo_area = compute_bounding_box(lat, lon, eff_radius)
+    in_india = is_coordinates_in_india(lat, lon)
+    cache_key = f"{round(lat, 3)}:{round(lon, 3)}:{round(eff_radius, 1)}:{location_name.lower().strip()}"
     now_mono = time.monotonic()
 
     if not force_refresh and cache_key in _CACHE:
@@ -1345,9 +1678,9 @@ async def fetch_live_environmental_data(
         weather, air_quality, openaq, cpcb, firms = await asyncio.gather(
             _fetch_open_meteo_weather(client, lat, lon),
             _fetch_open_meteo_air_quality(client, lat, lon),
-            _fetch_openaq_stations(client, lat, lon),
-            _fetch_cpcb_stations(client, lat, lon, location_name),
-            _fetch_nasa_firms_fires(client, lat, lon),
+            _fetch_openaq_stations(client, lat, lon, radius_km=eff_radius),
+            _fetch_cpcb_stations(client, lat, lon, location_name, radius_km=eff_radius),
+            _fetch_nasa_firms_fires(client, lat, lon, radius_km=eff_radius),
         )
 
     w_cur = weather.get("current") or {}
@@ -1369,26 +1702,43 @@ async def fetch_live_environmental_data(
         requested_lon=lon,
     )
 
-    # Prefer physical station CPCB NAQI if a nearby CPCB station published valid pollutants;
-    # otherwise surface CPCB calculation evaluated on Open-Meteo 24h/8h modeled window (labeled clearly).
+    # Prefer physical station CPCB NAQI only for Indian coordinates; outside India mark reference-only.
     cpcb_stations = cpcb.get("stations") or []
     cpcb_naqi = (
         cpcb_stations[0]["cpcb_naqi"]
-        if cpcb_stations and cpcb_stations[0].get("cpcb_naqi")
+        if in_india and cpcb_stations and cpcb_stations[0].get("cpcb_naqi")
         else air_quality.get("cpcb_naqi")
     )
     if cpcb_naqi:
-        cpcb_naqi = {
-            **cpcb_naqi,
-            "source_label": (
-                f"CPCB Station ({cpcb_stations[0]['name']})"
-                if cpcb_stations
-                else "Open-Meteo 24h/8h Modeled Series (NOT a physical CPCB station)"
-            ),
-            "observation_type": (
-                "station_observation" if cpcb_stations else "modeled_analysis"
-            ),
-        }
+        if in_india:
+            cpcb_naqi = {
+                **cpcb_naqi,
+                "applicable_region": "India",
+                "is_local_india": True,
+                "source_label": (
+                    f"CPCB Station ({cpcb_stations[0]['name']})"
+                    if cpcb_stations
+                    else "Open-Meteo 24h/8h Modeled Series (NOT a physical CPCB station)"
+                ),
+                "observation_type": (
+                    "station_observation" if cpcb_stations else "modeled_analysis"
+                ),
+            }
+        else:
+            cpcb_naqi = {
+                **cpcb_naqi,
+                "applicable_region": "India",
+                "is_local_india": False,
+                "official_aqi": None,
+                "official_aqi_available": False,
+                "category": "Outside CPCB Jurisdiction",
+                "calculation_explanation": (
+                    "Selected location is outside India. Indian CPCB NAQI is NOT published as the local "
+                    "official AQI outside India; reference pollutant sub-indices and US EPA AQI apply locally."
+                ),
+                "source_label": "Reference Only (Location Outside India CPCB Jurisdiction)",
+                "observation_type": "modeled_analysis",
+            }
 
     payload = {
         "mode": "live",
@@ -1397,6 +1747,9 @@ async def fetch_live_environmental_data(
         "location_name": location_name,
         "latitude": lat,
         "longitude": lon,
+        "radius_km": eff_radius,
+        "query_area": geo_area,
+        "in_india": in_india,
         "fetched_at": to_iso_utc(utc_now()),
         "status": "available" if any_available else "unavailable",
         "quality": quality_info,

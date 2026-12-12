@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
   BarChart3,
+  Droplets,
   Filter,
   MapPin,
   ShieldAlert,
@@ -14,6 +15,7 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
+  ComposedChart,
   Legend,
   Line,
   LineChart,
@@ -34,10 +36,12 @@ import {
 } from "../components/StatusViews";
 import { formatShortTime, formatTimestamp, HAZARD_CATEGORIES } from "../utils/formatters";
 
-export default function AnalyticsPage({ mode, scenario, refreshKey }) {
+export default function AnalyticsPage({ location, mode, scenario, refreshKey }) {
   const [data, setData] = useState(null);
+  const [dashOverview, setDashOverview] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const abortRef = useRef(null);
 
   const [filters, setFilters] = useState({
     start_date: "",
@@ -47,25 +51,57 @@ export default function AnalyticsPage({ mode, scenario, refreshKey }) {
   });
 
   const loadAnalytics = async (activeFilters = filters) => {
+    if (abortRef.current) abortRef.current.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
     setLoading(true);
     setError(null);
     try {
-      const res = await api.getAnalytics({
-        ...activeFilters,
-        mode,
-        scenario: mode === "demo" ? scenario : undefined,
-      });
-      setData(res);
+      const [anaRes, ovRes] = await Promise.all([
+        api.getAnalytics(
+          {
+            ...activeFilters,
+            mode,
+            scenario: mode === "demo" ? scenario : undefined,
+          },
+          { signal: ctrl.signal }
+        ),
+        api
+          .getDashboard(
+            {
+              latitude: location?.latitude,
+              longitude: location?.longitude,
+              radius_km: location?.radiusKm || 10,
+              location: location?.displayName || location?.name,
+              mode,
+              scenario: mode === "demo" ? scenario : undefined,
+            },
+            { signal: ctrl.signal }
+          )
+          .catch(() => null),
+      ]);
+      if (ctrl.signal.aborted) return;
+      setData(anaRes);
+      if (ovRes) setDashOverview(ovRes);
     } catch (err) {
+      if (err?.name === "AbortError" || ctrl.signal.aborted) return;
       setError(err.message);
     } finally {
-      setLoading(false);
+      if (!ctrl.signal.aborted) setLoading(false);
     }
   };
 
   useEffect(() => {
     loadAnalytics(filters);
-  }, [mode, scenario, refreshKey]);
+    return () => abortRef.current?.abort();
+  }, [
+    location?.latitude,
+    location?.longitude,
+    location?.radiusKm,
+    mode,
+    scenario,
+    refreshKey,
+  ]);
 
   const handleApplyFilters = (e) => {
     e.preventDefault();
@@ -97,6 +133,19 @@ export default function AnalyticsPage({ mode, scenario, refreshKey }) {
     fullTime: formatTimestamp(pt.timestamp),
   }));
   const tempSeries = (data.temperature_history || []).map((pt) => ({
+    ...pt,
+    label: formatShortTime(pt.timestamp) || pt.timestamp,
+    fullTime: formatTimestamp(pt.timestamp),
+  }));
+  const liveWeatherHumiditySeries = (dashOverview?.trends || []).map((pt) => ({
+    label: formatShortTime(pt.timestamp) || pt.timestamp,
+    fullTime: formatTimestamp(pt.timestamp),
+    temperature_c: pt.temperature_c,
+    humidity_pct: pt.humidity_pct,
+    pm25: pt.pm25,
+    pm10: pt.pm10,
+  }));
+  const forecastSeries = (dashOverview?.forecast_vs_observed || []).map((pt) => ({
     ...pt,
     label: formatShortTime(pt.timestamp) || pt.timestamp,
     fullTime: formatTimestamp(pt.timestamp),
@@ -266,31 +315,107 @@ export default function AnalyticsPage({ mode, scenario, refreshKey }) {
           )}
         </SectionCard>
 
-        <SectionCard title="Temperature & Wind History" subtitle="Thermal fluctuations and atmospheric dispersion">
-          {tempSeries.length === 0 ? (
+        <SectionCard title="Temperature, Humidity & Wind Trends" subtitle="Thermal progression, relative humidity, and atmospheric dispersion">
+          {tempSeries.length === 0 && liveWeatherHumiditySeries.length === 0 ? (
             <EmptyState
               icon={Thermometer}
-              title="No temperature history in selected range"
+              title="No temperature or humidity history in selected range"
               description="Weather telemetry populates automatically as measurements are recorded."
             />
           ) : (
             <div className="h-64 w-full">
               <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={tempSeries} margin={{ top: 6, right: 12, left: -12, bottom: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(52,211,153,0.1)" />
-                  <XAxis dataKey="label" stroke="#6ee7b7" fontSize={10} />
-                  <YAxis stroke="#6ee7b7" fontSize={10} />
+                <LineChart
+                  data={liveWeatherHumiditySeries.length > 0 ? liveWeatherHumiditySeries : tempSeries}
+                  margin={{ top: 6, right: 12, left: -12, bottom: 0 }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(145,170,160,0.14)" />
+                  <XAxis dataKey="label" stroke="#91AAA0" fontSize={11} />
+                  <YAxis stroke="#91AAA0" fontSize={11} />
                   <Tooltip
                     content={
                       <CustomChartTooltip
-                        unitMap={{ temperature_c: "°C", wind_speed_kmh: "km/h" }}
+                        unitMap={{ temperature_c: "°C", humidity_pct: "%", wind_speed_kmh: "km/h" }}
                       />
                     }
                   />
                   <Legend />
-                  <Line type="monotone" dataKey="temperature_c" name="Temp" stroke="#f59e0b" dot={false} strokeWidth={2.2} />
-                  <Line type="monotone" dataKey="wind_speed_kmh" name="Wind" stroke="#34d399" dot={false} strokeWidth={2.2} />
+                  <Line type="monotone" dataKey="temperature_c" name="Temperature" stroke="#F4B942" dot={false} strokeWidth={2.2} connectNulls />
+                  <Line type="monotone" dataKey="humidity_pct" name="Humidity (%)" stroke="#36BFC4" dot={false} strokeWidth={2.2} connectNulls />
+                  {tempSeries.length > 0 && liveWeatherHumiditySeries.length === 0 && (
+                    <Line type="monotone" dataKey="wind_speed_kmh" name="Wind" stroke="#18C995" dot={false} strokeWidth={2} connectNulls />
+                  )}
                 </LineChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </SectionCard>
+      </div>
+
+      {/* Pollutant Comparisons + Forecast vs Observation */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        <SectionCard
+          title="Pollutant Comparisons (PM2.5 vs PM10)"
+          subtitle={`Hourly fine vs coarse particulate trends near ${location?.displayName || location?.name || "selected location"}`}
+        >
+          {liveWeatherHumiditySeries.length === 0 ? (
+            <EmptyState
+              icon={Droplets}
+              title="No multi-pollutant series in selected view"
+              description="Pollutant comparison renders when Open-Meteo or station particulate series load."
+            />
+          ) : (
+            <div className="h-64 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={liveWeatherHumiditySeries.slice(-12)} margin={{ top: 6, right: 12, left: -12, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(145,170,160,0.14)" />
+                  <XAxis dataKey="label" stroke="#91AAA0" fontSize={11} />
+                  <YAxis stroke="#91AAA0" fontSize={11} />
+                  <Tooltip content={<CustomChartTooltip unitMap={{ pm25: "µg/m³", pm10: "µg/m³" }} />} />
+                  <Legend />
+                  <Bar dataKey="pm25" name="PM2.5" fill="#36BFC4" radius={[5, 5, 0, 0]} />
+                  <Bar dataKey="pm10" name="PM10" fill="#18C995" radius={[5, 5, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </SectionCard>
+
+        <SectionCard
+          title="Forecast vs. Observation Comparison"
+          subtitle="Observed measurements aligned with Open-Meteo modeled trajectory"
+        >
+          {forecastSeries.length === 0 ? (
+            <EmptyState
+              icon={Activity}
+              title="Forecast comparison unavailable"
+              description="Observed vs modeled timeline populates when live or demo telemetry streams are active."
+            />
+          ) : (
+            <div className="h-64 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <ComposedChart data={forecastSeries} margin={{ top: 6, right: 12, left: -12, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(145,170,160,0.14)" />
+                  <XAxis dataKey="label" stroke="#91AAA0" fontSize={11} />
+                  <YAxis stroke="#91AAA0" fontSize={11} />
+                  <Tooltip
+                    content={
+                      <CustomChartTooltip
+                        unitMap={{
+                          observed_aqi: "AQI",
+                          forecast_aqi: "AQI",
+                          observed_temp_c: "°C",
+                          forecast_temp_c: "°C",
+                        }}
+                      />
+                    }
+                  />
+                  <Legend />
+                  <Line type="monotone" dataKey="observed_aqi" name="Observed AQI" stroke="#18C995" strokeWidth={2.2} dot={false} connectNulls />
+                  <Line type="monotone" dataKey="forecast_aqi" name="Forecast AQI" stroke="#36BFC4" strokeDasharray="5 4" strokeWidth={2} dot={false} connectNulls />
+                  <Line type="monotone" dataKey="observed_temp_c" name="Obs Temp" stroke="#F4B942" strokeWidth={1.8} dot={false} connectNulls />
+                  <Line type="monotone" dataKey="forecast_temp_c" name="Fcst Temp" stroke="#F06464" strokeDasharray="4 4" strokeWidth={1.8} dot={false} connectNulls />
+                </ComposedChart>
               </ResponsiveContainer>
             </div>
           )}

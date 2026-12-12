@@ -1,5 +1,6 @@
 """Comprehensive tests for EcoPulse accuracy, CPCB AQI, ML persistence, map layers, and alerts."""
 
+import asyncio
 from datetime import timedelta
 
 import httpx
@@ -22,9 +23,13 @@ from app.services.cpcb_aqi import (
     compute_pollutant_sub_index,
 )
 from app.services.external_apis import (
+    _FIRMS_CACHE,
     _fetch_nasa_firms_fires,
     _fetch_open_meteo_weather,
     assess_data_quality_and_freshness,
+    check_nasa_firms_mapkey_status,
+    clear_firms_cache,
+    fetch_nasa_firms_fires,
     is_nasa_firms_configured,
 )
 from app.utils import to_iso_utc, utc_now
@@ -191,37 +196,39 @@ def test_data_quality_freshness_and_stale_handling() -> None:
     assert fresh_res["data_quality_score"] >= 95.0
 
 
-@pytest.mark.asyncio
-async def test_external_api_rate_limit_failure_and_firms_csv() -> None:
-    def _handler_429(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(429, text="Rate limited", request=request)
+def test_external_api_rate_limit_failure_and_firms_csv() -> None:
+    async def _run() -> None:
+        def _handler_429(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(429, text="Rate limited", request=request)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_429)) as client:
-        w_err = await _fetch_open_meteo_weather(client, 28.6139, 77.2090)
-        assert w_err["status"] == "rate_limited"
-        assert "429" in w_err["error"]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_429)) as client:
+            w_err = await _fetch_open_meteo_weather(client, 28.6139, 77.2090)
+            assert w_err["status"] == "rate_limited"
+            assert "429" in w_err["error"]
 
-    csv_body = (
-        "latitude,longitude,bright_ti4,scan,track,acq_date,acq_time,satellite,"
-        "instrument,confidence,version,bright_ti5,frp,daynight\n"
-        "28.625,77.220,342.4,0.4,0.4,2026-12-10,0815,N20,VIIRS,h,2.0NRT,295.1,32.6,D\n"
-    )
+        csv_body = (
+            "latitude,longitude,bright_ti4,scan,track,acq_date,acq_time,satellite,"
+            "instrument,confidence,version,bright_ti5,frp,daynight\n"
+            "28.625,77.220,342.4,0.4,0.4,2026-12-10,0815,N20,VIIRS,h,2.0NRT,295.1,32.6,D\n"
+        )
 
-    def _handler_firms(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, text=csv_body, request=request)
+        def _handler_firms(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text=csv_body, request=request)
 
-    settings = get_settings()
-    orig_key = settings.nasa_firms_map_key
-    settings.nasa_firms_map_key = "test-firms-key"
-    try:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_firms)) as client:
-            firms_res = await _fetch_nasa_firms_fires(client, 28.6139, 77.2090)
-            assert firms_res["status"] == "available"
-            assert firms_res["observation_type"] == "satellite_detection"
-            assert firms_res["count"] == 1
-            assert firms_res["fires"][0]["frp_mw"] == pytest.approx(32.6)
-    finally:
-        settings.nasa_firms_map_key = orig_key
+        settings = get_settings()
+        orig_key = settings.nasa_firms_map_key
+        settings.nasa_firms_map_key = "test-firms-key"
+        try:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_firms)) as client:
+                firms_res = await _fetch_nasa_firms_fires(client, 28.6139, 77.2090)
+                assert firms_res["status"] == "available"
+                assert firms_res["observation_type"] == "satellite_detection"
+                assert firms_res["count"] == 1
+                assert firms_res["fires"][0]["frp_mw"] == pytest.approx(32.6)
+        finally:
+            settings.nasa_firms_map_key = orig_key
+
+    asyncio.run(_run())
 
 
 def test_ml_quality_filtering_persistence_4domains_and_reviewed_eval() -> None:
@@ -605,69 +612,71 @@ def test_insufficient_evidence_refusal_data_quality_and_anomalies_api() -> None:
         assert "unavailable" in ask_offline.json()["answer"].lower() or "stale" in ask_offline.json()["answer"].lower()
 
 
-@pytest.mark.asyncio
-async def test_nasa_firms_placeholder_invalid_key_redaction_and_empty_csv() -> None:
+def test_nasa_firms_placeholder_invalid_key_redaction_and_empty_csv() -> None:
     settings = get_settings()
     orig_key = settings.nasa_firms_map_key
     secret_key = "supersecretfirmskey1234567890abcd"
 
-    try:
-        # Placeholder string in .env must resolve as unconfigured without external calls
-        settings.nasa_firms_map_key = "your_key_here"
-        assert is_nasa_firms_configured() is False
-        async with httpx.AsyncClient() as client:
-            unconf = await _fetch_nasa_firms_fires(client, 12.9716, 77.5946)
-        assert unconf["status"] == "unconfigured"
-        assert unconf["configured"] is False
-        assert unconf["fires"] == []
-        assert unconf["count"] == 0
+    async def _run() -> None:
+        try:
+            # Placeholder string in .env must resolve as unconfigured without external calls
+            settings.nasa_firms_map_key = "your_key_here"
+            assert is_nasa_firms_configured() is False
+            async with httpx.AsyncClient() as client:
+                unconf = await _fetch_nasa_firms_fires(client, 12.9716, 77.5946)
+            assert unconf["status"] == "unconfigured"
+            assert unconf["configured"] is False
+            assert unconf["fires"] == []
+            assert unconf["count"] == 0
 
-        # Invalid MAP_KEY HTTP 200 text response must classify cleanly as auth_error
-        settings.nasa_firms_map_key = secret_key
-        assert is_nasa_firms_configured() is True
+            # Invalid MAP_KEY HTTP 200 text response must classify cleanly as auth_error
+            settings.nasa_firms_map_key = secret_key
+            assert is_nasa_firms_configured() is True
 
-        def _handler_invalid_key(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, text="Invalid MAP_KEY.", request=request)
+            def _handler_invalid_key(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(200, text="Invalid MAP_KEY.", request=request)
 
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(_handler_invalid_key)
-        ) as client:
-            auth_err = await _fetch_nasa_firms_fires(client, 12.9716, 77.5946)
-        assert auth_err["status"] == "auth_error"
-        assert auth_err["fires"] == []
-        assert secret_key not in (auth_err.get("error") or "")
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(_handler_invalid_key)
+            ) as client:
+                auth_err = await _fetch_nasa_firms_fires(client, 12.9716, 77.5946)
+            assert auth_err["status"] == "auth_error"
+            assert auth_err["fires"] == []
+            assert secret_key not in (auth_err.get("error") or "")
 
-        # Empty CSV (header only, 0 fires) must succeed cleanly with available status
-        csv_header_only = (
-            "latitude,longitude,bright_ti4,scan,track,acq_date,acq_time,satellite,"
-            "instrument,confidence,version,bright_ti5,frp,daynight\n"
-        )
+            # Empty CSV (header only, 0 fires) must succeed cleanly with available status
+            csv_header_only = (
+                "latitude,longitude,bright_ti4,scan,track,acq_date,acq_time,satellite,"
+                "instrument,confidence,version,bright_ti5,frp,daynight\n"
+            )
 
-        def _handler_empty_csv(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, text=csv_header_only, request=request)
+            def _handler_empty_csv(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(200, text=csv_header_only, request=request)
 
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(_handler_empty_csv)
-        ) as client:
-            empty_res = await _fetch_nasa_firms_fires(client, 12.9716, 77.5946)
-        assert empty_res["status"] == "available"
-        assert empty_res["count"] == 0
-        assert empty_res["fires"] == []
-        assert empty_res["bbox"]["west"] == pytest.approx(77.1446)
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(_handler_empty_csv)
+            ) as client:
+                empty_res = await _fetch_nasa_firms_fires(client, 12.9716, 77.5946)
+            assert empty_res["status"] == "available"
+            assert empty_res["count"] == 0
+            assert empty_res["fires"] == []
+            assert empty_res["bbox"]["west"] == pytest.approx(77.1446)
 
-        # Network errors mentioning FIRMS URL must NEVER leak MAP_KEY in error string
-        def _handler_connect_err(request: httpx.Request) -> httpx.Response:
-            raise httpx.ConnectError(f"Connect failed for {request.url}", request=request)
+            # Network errors mentioning FIRMS URL must NEVER leak MAP_KEY in error string
+            def _handler_connect_err(request: httpx.Request) -> httpx.Response:
+                raise httpx.ConnectError(f"Connect failed for {request.url}", request=request)
 
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(_handler_connect_err)
-        ) as client:
-            net_err = await _fetch_nasa_firms_fires(client, 12.9716, 77.5946)
-        assert net_err["status"] == "unavailable"
-        assert secret_key not in (net_err.get("error") or "")
-        assert secret_key not in (net_err.get("message") or "")
-    finally:
-        settings.nasa_firms_map_key = orig_key
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(_handler_connect_err)
+            ) as client:
+                net_err = await _fetch_nasa_firms_fires(client, 12.9716, 77.5946)
+            assert net_err["status"] == "unavailable"
+            assert secret_key not in (net_err.get("error") or "")
+            assert secret_key not in (net_err.get("message") or "")
+        finally:
+            settings.nasa_firms_map_key = orig_key
+
+    asyncio.run(_run())
 
 
 def test_firms_endpoint_and_bengaluru_default() -> None:
@@ -739,3 +748,326 @@ def test_demo_scenario_switch_serializes_generated_alert_cleanly() -> None:
         assert body["active_scenario"] == "pollution_spike"
         gen_alert = body["risk_assessment"].get("generated_alert")
         assert gen_alert is None or isinstance(gen_alert, dict)
+
+
+def test_firms_detections_endpoint_csv_filtering_caching_and_demo_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reset_test_state()
+    clear_firms_cache()
+    settings = get_settings()
+    orig_key = settings.nasa_firms_map_key
+    secret_key = "1234567890abcdef1234567890abcdef"
+    settings.nasa_firms_map_key = secret_key
+
+    # Sample FIRMS VIIRS_NOAA20_NRT CSV containing 1 valid in-bounds hotspot,
+    # 1 out-of-bounds hotspot, and 1 malformed coordinate row.
+    sample_csv = (
+        "latitude,longitude,bright_ti4,scan,track,acq_date,acq_time,satellite,"
+        "instrument,confidence,version,bright_ti5,frp,daynight\n"
+        "12.9821,77.6114,328.4,0.4,0.4,2026-12-10,0815,N20,VIIRS,n,2.0NRT,295.1,6.7,D\n"
+        "13.5500,77.6100,340.0,0.4,0.4,2026-12-10,0815,N20,VIIRS,h,2.0NRT,298.0,15.2,D\n"
+        "NaN,77.6000,320.0,0.4,0.4,2026-12-10,0815,N20,VIIRS,l,2.0NRT,290.0,2.1,N\n"
+    )
+    captured_urls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured_urls.append(str(request.url))
+        return httpx.Response(200, text=sample_csv, request=request)
+
+    async def _run_async_checks() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as mock_client:
+            parsed = await _fetch_nasa_firms_fires(
+                mock_client,
+                lat=12.9716,
+                lon=77.5946,
+                west=77.4,
+                south=12.8,
+                east=77.8,
+                north=13.2,
+                day_range=2,
+                source="VIIRS_NOAA20_NRT",
+            )
+        assert len(captured_urls) == 1
+        assert "/VIIRS_NOAA20_NRT/77.4,12.8,77.8,13.2/2" in captured_urls[0]
+        assert parsed["status"] == "available"
+        assert parsed["source"] == "VIIRS_NOAA20_NRT"
+        assert parsed["day_range"] == 2
+        assert parsed["bbox"]["string"] == "77.4,12.8,77.8,13.2"
+        assert parsed["count"] == 1
+        assert len(parsed["detections"]) == 1
+        hit = parsed["detections"][0]
+        assert hit["latitude"] == pytest.approx(12.9821)
+        assert hit["longitude"] == pytest.approx(77.6114)
+        assert hit["bright_ti4"] == pytest.approx(328.4)
+        assert hit["bright_ti5"] == pytest.approx(295.1)
+        assert hit["scan"] == pytest.approx(0.4)
+        assert hit["track"] == pytest.approx(0.4)
+        assert hit["version"] == "2.0NRT"
+        assert hit["acq_date"] == "2026-12-10"
+        assert hit["acq_time"] == "0815"
+        assert hit["satellite"] == "N20"
+        assert hit["instrument"] == "VIIRS"
+        assert hit["confidence"] == "n"
+        assert hit["frp"] == pytest.approx(6.7)
+        assert hit["daynight"] == "D"
+        assert hit["is_simulated"] is False
+        assert parsed["query_bbox"] == "77.4,12.8,77.8,13.2"
+        assert parsed["requested_days"] == 2
+        assert parsed["records_count"] == 1
+        assert parsed["data_timestamp"] == "2026-12-10T08:15:00Z"
+        assert parsed["fetched_at"] is not None
+        assert parsed["http_status"] == 200
+        assert "latitude" in parsed["available_columns"]
+
+        # Verify UTF-8 BOM + missing optional columns are parsed without discarding valid rows
+        bom_csv = "\ufefflatitude,longitude,frp\n12.4000,76.9000,\n"
+
+        def _bom_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text=bom_csv, request=request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_bom_handler)) as bom_client:
+            bom_parsed = await _fetch_nasa_firms_fires(
+                bom_client,
+                lat=12.9716,
+                lon=77.5946,
+                west=76.5,
+                south=12.0,
+                east=79.0,
+                north=14.5,
+                day_range=5,
+                source="VIIRS_NOAA21_NRT",
+            )
+        assert bom_parsed["status"] == "available"
+        assert bom_parsed["source"] == "VIIRS_NOAA21_NRT"
+        assert bom_parsed["requested_days"] == 5
+        assert bom_parsed["query_bbox"] == "76.5,12.0,79.0,14.5"
+        assert bom_parsed["records_count"] == 1
+        assert bom_parsed["detections"][0]["frp"] is None
+
+    try:
+        asyncio.run(_run_async_checks())
+
+        # Verify in-memory cache behavior for fetch_nasa_firms_fires & GET /api/firms/detections
+        call_count = 0
+        serve_empty = False
+        empty_header_csv = (
+            "latitude,longitude,bright_ti4,scan,track,acq_date,acq_time,satellite,"
+            "instrument,confidence,version,bright_ti5,frp,daynight\n"
+        )
+
+        async def _fake_get_with_retry(_client, url: str, params=None):
+            nonlocal call_count
+            call_count += 1
+            body_text = empty_header_csv if serve_empty else sample_csv
+            return httpx.Response(200, text=body_text, request=httpx.Request("GET", url))
+
+        monkeypatch.setattr("app.services.external_apis._get_with_retry", _fake_get_with_retry)
+        with TestClient(app) as client:
+            # Empty responses must NOT stay stuck in cache and must report exact empty message
+            serve_empty = True
+            empty1 = client.get("/api/firms/detections?bbox=76.5,12.0,79.0,14.5&day_range=5")
+            assert empty1.status_code == 200
+            eb1 = empty1.json()
+            assert eb1["status"] == "available"
+            assert eb1["records_count"] == 0
+            assert eb1["cached"] is False
+            assert eb1["message"] == "No satellite thermal anomalies were returned for this area and time period."
+            assert len(_FIRMS_CACHE) == 0
+
+            serve_empty = False
+            call_count = 0
+            first = client.get("/api/firms/detections")
+            assert first.status_code == 200
+            body1 = first.json()
+            assert body1["status"] == "available"
+            assert body1["cached"] is False
+            assert body1["bbox"]["string"] == "77.4,12.8,77.8,13.2"
+            assert body1["query_bbox"] == "77.4,12.8,77.8,13.2"
+            assert body1["records_count"] == 1
+            assert body1["source"] == "VIIRS_NOAA20_NRT"
+            assert body1["day_range"] == 2
+            assert body1["requested_days"] == 2
+            assert len(body1["detections"]) == 1
+            assert secret_key not in first.text
+
+            second = client.get("/api/firms/detections")
+            assert second.status_code == 200
+            body2 = second.json()
+            assert body2["cached"] is True
+            assert call_count == 1
+            assert len(_FIRMS_CACHE) == 1
+
+            forced = client.get("/api/firms/detections?refresh=true")
+            assert forced.status_code == 200
+            assert forced.json()["cached"] is False
+            assert call_count == 2
+
+            # Demo isolation check
+            demo = client.get("/api/firms/detections?mode=demo&scenario=fire_hotspot_observation")
+            assert demo.status_code == 200
+            demo_body = demo.json()
+            assert demo_body["status"] == "simulated"
+            assert demo_body["is_simulated"] is True
+            assert demo_body["mode"] == "demo"
+            assert len(demo_body["detections"]) >= 1
+
+            # Invalid bbox query validation
+            bad_bbox = client.get("/api/firms/detections?bbox=77.8,12.8,77.4,13.2")
+            assert bad_bbox.status_code == 400
+            bad_fmt = client.get("/api/firms/detections?bbox=not-a-bbox")
+            assert bad_fmt.status_code == 400
+    finally:
+        clear_firms_cache()
+        settings.nasa_firms_map_key = orig_key
+
+
+def test_firms_mapkey_status_endpoint_and_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reset_test_state()
+    settings = get_settings()
+    orig_key = settings.nasa_firms_map_key
+    secret_key = "fedcba0987654321fedcba0987654321"
+
+    async def _run_async_checks() -> None:
+        settings.nasa_firms_map_key = ""
+        unconf = await check_nasa_firms_mapkey_status()
+        assert unconf["status"] == "unconfigured"
+        assert unconf["valid"] is False
+
+        settings.nasa_firms_map_key = secret_key
+
+        def _valid_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "transaction_limit": 5000,
+                    "current_transactions": 14,
+                    "transaction_interval": "10 minutes",
+                },
+                request=request,
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_valid_handler)) as client:
+            valid_res = await check_nasa_firms_mapkey_status(client=client)
+        assert valid_res["status"] == "valid"
+        assert valid_res["valid"] is True
+        assert valid_res["transaction_limit"] == 5000
+        assert valid_res["current_transactions"] == 14
+        assert secret_key not in str(valid_res)
+
+        def _invalid_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                text=f"Invalid MAP_KEY value ({secret_key})",
+                request=request,
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_invalid_handler)) as client:
+            invalid_res = await check_nasa_firms_mapkey_status(client=client)
+        assert invalid_res["status"] == "auth_error"
+        assert invalid_res["valid"] is False
+        assert secret_key not in str(invalid_res)
+
+        def _rate_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text="Exceeds transaction limit", request=request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_rate_handler)) as client:
+            rate_res = await check_nasa_firms_mapkey_status(client=client)
+        assert rate_res["status"] == "rate_limited"
+        assert rate_res["valid"] is False
+
+    try:
+        asyncio.run(_run_async_checks())
+
+        async def _mock_status_call(_client=None):
+            return {
+                "status": "valid",
+                "configured": True,
+                "valid": True,
+                "provider": "NASA FIRMS mapkey_status",
+                "transaction_limit": 5000,
+                "current_transactions": 1,
+                "transaction_interval": "10 minutes",
+                "message": "Verified via mock",
+                "error": None,
+            }
+
+        monkeypatch.setattr("app.services.external_apis._get_with_retry", lambda *a, **k: None)
+        monkeypatch.setattr("app.routers.monitoring.check_nasa_firms_mapkey_status", _mock_status_call)
+        with TestClient(app) as client:
+            resp = client.get("/api/firms/status")
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["valid"] is True
+            assert secret_key not in resp.text
+    finally:
+        settings.nasa_firms_map_key = orig_key
+
+
+def test_demo_switching_all_scenarios_and_concurrent_sync() -> None:
+    """Verify every demo scenario switches cleanly across dashboard/alerts/reports/recs and parallel SQLite syncs."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.services.demo_service import DEMO_SCENARIOS, sync_demo_scenario_records
+
+    reset_test_state()
+
+    def _concurrent_sync(sc_id: str):
+        db = SessionLocal()
+        try:
+            return sync_demo_scenario_records(
+                db, sc_id, "Bengaluru", 12.9716, 77.5946, force_reset=False
+            )
+        finally:
+            db.close()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_concurrent_sync, ["extreme_heat"] * 6))
+    assert len(results) == 6
+    assert all(r["scenario"]["id"] == "extreme_heat" for r in results)
+
+    reset_test_state()
+    with TestClient(app) as client:
+        # Direct tab access in demo mode without prior POST /api/demo/scenario
+        alerts_direct = client.get("/api/alerts?mode=demo&scenario=high_risk_alert")
+        assert alerts_direct.status_code == 200
+        assert any(a["demo_scenario"] == "high_risk_alert" for a in alerts_direct.json())
+
+        reports_direct = client.get("/api/reports?mode=demo&scenario=waste_burning")
+        assert reports_direct.status_code == 200
+        assert any(r["demo_scenario"] == "waste_burning" for r in reports_direct.json())
+
+        recs_direct = client.get("/api/recommendations?mode=demo&scenario=extreme_heat")
+        assert recs_direct.status_code == 200
+        assert len(recs_direct.json()["recommendations"]) >= 1
+
+        # Cycle cleanly through every supported demo scenario via POST /api/demo/scenario & GET /api/dashboard
+        for sc_id in DEMO_SCENARIOS:
+            sw = client.post(
+                "/api/demo/scenario",
+                json={
+                    "scenario": sc_id,
+                    "location_name": "Bengaluru",
+                    "latitude": 12.9716,
+                    "longitude": 77.5946,
+                },
+            )
+            assert sw.status_code == 200
+            sw_body = sw.json()
+            assert sw_body["active_scenario"] == sc_id
+            assert sw_body["is_simulated"] is True
+
+            dash = client.get(f"/api/dashboard?mode=demo&scenario={sc_id}&location=Bengaluru")
+            assert dash.status_code == 200
+            dash_body = dash.json()
+            assert dash_body["mode"] == "demo"
+            assert dash_body["scenario"] == sc_id
+            assert dash_body["is_simulated"] is True
+            if sc_id == "stale_or_unavailable":
+                assert dash_body["current_metrics"] is None
+                assert dash_body["risk_assessment"]["risk_category"] == "INSUFFICIENT_DATA"
+            else:
+                assert dash_body["current_metrics"] is not None
+                assert dash_body["risk_assessment"]["risk_score"] is not None

@@ -219,9 +219,15 @@ class EnvironmentalAlert(Base):
     explanation: Mapped[str] = mapped_column(Text, nullable=False)
     recommended_action: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="active", index=True)
+    alert_type: Mapped[str] = mapped_column(
+        String(48), nullable=False, default="current_condition", index=True
+    )
     source_type: Mapped[str] = mapped_column(
         String(48), nullable=False, default="automated_threshold"
     )
+    data_source: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    risk_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    metadata_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     verification_status: Mapped[str] = mapped_column(
         String(32), nullable=False, default="unverified_preliminary"
     )
@@ -235,6 +241,10 @@ class EnvironmentalAlert(Base):
     resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
 
+    @property
+    def description(self) -> str:
+        return self.explanation
+
     assessment: Mapped[Optional["RiskAssessment"]] = relationship(
         "RiskAssessment", back_populates="alerts"
     )
@@ -243,6 +253,9 @@ class EnvironmentalAlert(Base):
     )
     recommendations: Mapped[List["Recommendation"]] = relationship(
         "Recommendation", back_populates="alert"
+    )
+    notifications: Mapped[List["UserNotification"]] = relationship(
+        "UserNotification", back_populates="alert", cascade="all, delete-orphan"
     )
 
 
@@ -309,3 +322,110 @@ class AnomalyRecord(Base):
     is_simulated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
     demo_scenario: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     detected_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now, index=True)
+
+
+class RiskPrediction(Base):
+    """Persisted short-term environmental risk forecast & post-horizon verification record."""
+
+    __tablename__ = "risk_predictions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    location_name: Mapped[str] = mapped_column(String(160), nullable=False, index=True)
+    latitude: Mapped[float] = mapped_column(Float, nullable=False)
+    longitude: Mapped[float] = mapped_column(Float, nullable=False)
+    prediction_timestamp: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utc_now, index=True
+    )
+    target_timestamp: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    horizon_hours: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    current_risk_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    predicted_risk_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    risk_category: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    risk_trend: Mapped[str] = mapped_column(String(32), nullable=False, default="stable")
+    model_name: Mapped[str] = mapped_column(String(96), nullable=False)
+    model_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    prediction_method: Mapped[str] = mapped_column(String(64), nullable=False)
+    confidence: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    data_quality: Mapped[str] = mapped_column(String(64), nullable=False, default="unknown")
+    actual_risk_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    actual_aqi: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    prediction_error: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    input_references_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    is_simulated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
+    demo_scenario: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+
+
+class UserNotification(Base):
+    """Per-alert notification item tracking unread/read state and delivery channel."""
+
+    __tablename__ = "user_notifications"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    alert_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("environmental_alerts.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    is_read: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
+    read_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    delivery_channel: Mapped[str] = mapped_column(String(32), nullable=False, default="in_app")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=utc_now, index=True
+    )
+
+    alert: Mapped["EnvironmentalAlert"] = relationship(
+        "EnvironmentalAlert", back_populates="notifications"
+    )
+
+
+class AlertPreference(Base):
+    """Persisted user or workspace alert & early-warning notification preferences."""
+
+    __tablename__ = "alert_preferences"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, unique=True
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    preferred_severity: Mapped[str] = mapped_column(String(24), nullable=False, default="MODERATE")
+    enabled_categories: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    monitored_locations_json: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    notification_radius: Mapped[float] = mapped_column(Float, nullable=False, default=10.0)
+    predictive_alerts_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    browser_notifications_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    email_notifications_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+
+
+class PushSubscription(Base):
+    """Web Push API device subscription (VAPID P-256 / auth secrets kept strictly server-side)."""
+
+    __tablename__ = "push_subscriptions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    endpoint: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
+    p256dh: Mapped[str] = mapped_column(String(255), nullable=False)
+    auth: Mapped[str] = mapped_column(String(255), nullable=False)
+    user_agent: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    device_label: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    location_name: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    latitude: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    longitude: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    notification_radius: Mapped[float] = mapped_column(Float, nullable=False, default=10.0)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    last_success_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    last_error: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    failure_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utc_now)

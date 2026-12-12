@@ -31,6 +31,7 @@ from ..models import (
     Recommendation,
     RiskAssessment,
 )
+from ..services.alert_engine import evaluate_current_and_anomaly_alerts
 from ..services.recommendation_engine import generate_recommendations
 from ..utils import haversine_km, pm25_to_us_aqi, utc_now
 from .evaluation import evaluate_unsupervised_pipeline
@@ -183,6 +184,9 @@ def evaluate_environmental_risk(
     aqi: Optional[float] = None,
     pm25: Optional[float] = None,
     pm10: Optional[float] = None,
+    no2: Optional[float] = None,
+    so2: Optional[float] = None,
+    o3: Optional[float] = None,
     temperature_c: Optional[float] = None,
     humidity_pct: Optional[float] = None,
     wind_speed_kmh: Optional[float] = None,
@@ -202,12 +206,14 @@ def evaluate_environmental_risk(
     demo_scenario: Optional[str] = None,
     measurement_id: Optional[int] = None,
     station_id: Optional[int] = None,
+    radius_km: float = 10.0,
     persist: bool = True,
     auto_alert: bool = True,
     include_evaluation: bool = False,
 ) -> Dict[str, Any]:
-    """Run 4-domain explainable risk scoring + reproducible Isolation Forest pipeline."""
+    """Run 5-domain explainable risk scoring + reproducible Isolation Forest pipeline."""
     settings = get_settings()
+    eff_radius_km = max(2.0, min(250.0, float(radius_km or 10.0)))
     all_records = load_historical_records_for_scope(
         db=db,
         latitude=latitude,
@@ -232,12 +238,19 @@ def evaluate_environmental_risk(
         latest_ref is not None
         and any(latest_ref.get(k) is not None for k in ("aqi", "pm25", "pm10"))
     )
-    has_heat_evidence = (temperature_c is not None or apparent_temp_c is not None) or (
-        latest_ref is not None and latest_ref.get("temperature_c") is not None
-    )
 
     nearby_reports = _fetch_nearby_reports(
-        db, latitude, longitude, is_simulated=is_simulated, scenario=demo_scenario
+        db,
+        latitude,
+        longitude,
+        is_simulated=is_simulated,
+        scenario=demo_scenario,
+        radius_km=eff_radius_km,
+    )
+    has_heat_evidence = (
+        (temperature_c is not None or apparent_temp_c is not None)
+        or (latest_ref is not None and latest_ref.get("temperature_c") is not None)
+        or any(r.category == "excessive_heat" for r in nearby_reports)
     )
     fires = firms_fires or []
     has_fire_evidence = bool(fires) or any(
@@ -556,9 +569,15 @@ def evaluate_environmental_risk(
     fcst_hot_h = sum(1 for r in (weather_forecast or [])[:12] if (r.get("temperature_c") or 0) >= 35.0)
     elevated_heat_hours = past_hot_h + fcst_hot_h
     d2_dur_pts = round(min(10.0, elevated_heat_hours * 1.1), 1) if effective_heat >= 32.0 else 0.0
+    heat_reports = [r for r in nearby_reports if r.category == "excessive_heat"]
+    d2_rep_pts = 0.0
+    for r in heat_reports:
+        mult = 1.0 if r.verification_status == "verified" else 0.45
+        d2_rep_pts += {"critical": 14.0, "high": 10.0, "moderate": 6.0, "low": 3.0}.get(r.severity, 6.0) * mult
+    d2_rep_pts = round(min(14.0, d2_rep_pts), 1)
 
     heat_domain_score: Optional[float] = (
-        round(min(100.0, d2_temp_pts + d2_trend_pts + d2_hum_pts + d2_dur_pts), 1)
+        round(min(100.0, d2_temp_pts + d2_trend_pts + d2_hum_pts + d2_dur_pts + d2_rep_pts), 1)
         if has_heat_evidence
         else None
     )
@@ -633,14 +652,14 @@ def evaluate_environmental_risk(
     fire_domain_factors = [
         {
             "factor": "Satellite Fire Hotspots (NASA FIRMS)",
-            "current_value": f"{len(fires)} detection(s) within 55 km",
+            "current_value": f"{len(fires)} detection(s) within {round(eff_radius_km, 1)} km scope",
             "baseline_value": "0 thermal anomalies",
             "points": d3_firms_pts,
             "explanation": "Weighted by proximity & FRP (MW). Thermal detections indicate heat/fire activity and do not independently confirm waste burning.",
         },
         {
             "factor": "Waste Burning & Smoke Reports",
-            "current_value": f"{len(fire_reports)} report(s) within 15 km",
+            "current_value": f"{len(fire_reports)} report(s) within {round(eff_radius_km, 1)} km",
             "baseline_value": "0 smoke incidents",
             "points": d3_rep_pts,
             "explanation": "Verified local burning/smoke incidents carry full weight; unverified reports remain provisional.",
@@ -1043,6 +1062,8 @@ def evaluate_environmental_risk(
     assessment_id: Optional[int] = None
     generated_alert: Optional[EnvironmentalAlert] = None
 
+    alert_generation_meta = {"created_alerts": [], "updated_existing_count": 0, "primary_alert": None}
+
     if persist:
         assessment = RiskAssessment(
             station_id=station_id,
@@ -1162,131 +1183,54 @@ def evaluate_environmental_risk(
                 )
             )
 
-        # Automated Alert Generation covering all 7 Alert Types with Persistence, Expiry & Uncertainty
-        repeated_smoke = len(fire_reports) >= 2
+        # Automated Multi-Domain Alert Generation via centralized Smart Alert Engine
         if auto_alert and (
-            risk_score >= 50.0
-            or (anomaly_detected and risk_score >= 42.0)
-            or repeated_smoke
+            risk_score >= 45.0
+            or anomaly_detected
+            or len([r for r in nearby_reports if r.category in ("waste_burning", "smoke")]) >= 2
+            or bool(fires)
+            or (aqi is not None and aqi >= settings.aqi_moderate_threshold)
+            or (pm25 is not None and pm25 >= settings.pm25_moderate_threshold)
+            or (no2 is not None and no2 >= 120.0)
+            or (so2 is not None and so2 >= 50.0)
+            or (o3 is not None and o3 >= settings.o3_alert_threshold)
+            or (has_heat_evidence and max(num_temp, num_apparent) >= settings.heat_moderate_threshold_c)
         ):
-            if repeated_smoke:
-                alert_cat = "repeated_smoke_reports"
-                alert_title = f"WARNING: Repeated Localized Smoke / Burning Reports in {location_name}"
-                alert_expl = (
-                    f"{len(fire_reports)} citizen smoke/waste-burning reports logged within 15 km; "
-                    f"PM2.5 {num_pm25:.1f} µg/m³."
-                )
-            elif fires and (fire_domain_score or 0.0) >= 45.0:
-                alert_cat = "nearby_fire_hotspot"
-                alert_title = f"WARNING: Nearby Satellite Fire Hotspot Detected Near {location_name}"
-                alert_expl = (
-                    f"{len(fires)} NASA FIRMS thermal detection(s) within 55 km; PM2.5 {num_pm25:.1f} µg/m³. "
-                    "Satellite thermal anomalies indicate heat/fire and require ground inspection to determine source."
-                )
-            elif (flood_domain_score or 0.0) >= 55.0 or eff_precip_24h >= settings.rain_flood_threshold_mm:
-                alert_cat = "flood_warning"
-                alert_title = f"WARNING: Flood & Heavy Runoff Hazard in {location_name}"
-                alert_expl = (
-                    f"Observed rainfall {eff_precip_24h:.1f} mm/24h (forecast {eff_precip_fcst:.1f} mm) "
-                    f"with {len(flood_reports)} flood report(s)."
-                )
-            elif (stagnation_domain_score or 0.0) >= 50.0:
-                alert_cat = "water_stagnation_report"
-                alert_title = f"WARNING: Localized Water Stagnation Risk in {location_name}"
-                alert_expl = (
-                    f"{len(stagnant_reports)} stagnant water report(s) under RH {eff_hum:.0f}%."
-                )
-            elif (heat_domain_score or 0.0) >= (air_domain_score or 0.0) and (
-                (heat_domain_score or 0.0) >= 55.0 or effective_heat >= settings.heat_alert_threshold_c
-            ):
-                alert_cat = "extreme_heat"
-                alert_title = f"WARNING: Extreme Heat Stress Detected in {location_name}"
-                alert_expl = (
-                    f"Ambient {num_temp:.1f}°C (apparent {num_apparent:.1f}°C, {elevated_heat_hours}h elevated). "
-                    f"{anomaly_summary}."
-                )
-            elif num_pm25 >= settings.pm25_alert_threshold or num_pm10 >= settings.pm10_alert_threshold:
-                alert_cat = "unusual_pm_levels"
-                alert_title = f"WARNING: Elevated Particulate Levels (PM2.5/PM10) in {location_name}"
-                alert_expl = (
-                    f"PM2.5 {num_pm25:.1f} µg/m³ / PM10 {num_pm10:.1f} µg/m³ exceed configured thresholds "
-                    f"({settings.pm25_alert_threshold}/{settings.pm10_alert_threshold} µg/m³)."
-                )
-            else:
-                alert_cat = "air_quality_spike"
-                alert_title = f"WARNING: Sudden Air Pollution Spike Detected in {location_name}"
-                alert_expl = (
-                    f"US AQI {num_aqi:.0f} (PM2.5 {num_pm25:.1f} µg/m³). {anomaly_summary}."
-                )
-
-            # Determine verification status and uncertainty transparently
-            uncertainty_reasons: List[str] = []
-            if freshness.get("is_stale"):
-                uncertainty_reasons.append(f"Underlying telemetry is stale ({freshness.get('label')}).")
-            if not is_simulated and not (quality_info or {}).get("has_physical_station"):
-                uncertainty_reasons.append("Derived from modeled atmospheric data without nearby physical station confirmation.")
-            if experimental_ml_output["persistence"]["is_transient"] and not aqi_pm25_spike_detected and not heat_anomaly_detected:
-                uncertainty_reasons.append("Single-point ML outlier pending consecutive persistence check.")
-            if pending_reports and not verified_reports and not fires:
-                uncertainty_reasons.append("Triggered with unverified citizen reports awaiting moderation.")
-
-            is_uncertain = bool(uncertainty_reasons)
-            uncertainty_note = " ".join(uncertainty_reasons) if uncertainty_reasons else None
-            alert_ver_status = (
-                "verified_sensor"
-                if ((quality_info or {}).get("has_physical_station") or (verified_reports and not is_uncertain))
-                else ("corroborated" if (verified_reports or experimental_ml_output["persistence"]["is_persistent"]) else "unverified_preliminary")
+            alert_generation_meta = evaluate_current_and_anomaly_alerts(
+                db=db,
+                location_name=location_name,
+                latitude=latitude,
+                longitude=longitude,
+                radius_km=eff_radius_km,
+                aqi=num_aqi if has_air_evidence else None,
+                cpcb_aqi=cpcb_aqi,
+                pm25=num_pm25 if has_air_evidence else None,
+                pm10=num_pm10 if has_air_evidence else None,
+                no2=no2,
+                so2=so2,
+                o3=o3,
+                temperature_c=num_temp if has_heat_evidence else None,
+                humidity_pct=eff_hum,
+                apparent_temp_c=num_apparent if has_heat_evidence else None,
+                wind_speed_kmh=eff_wind,
+                precip_24h_mm=eff_precip_24h,
+                forecast_precip_24h_mm=eff_precip_fcst,
+                aqi_delta=aqi_delta,
+                pm25_delta=pm25_delta,
+                firms_fires=fires,
+                nearby_reports=nearby_reports,
+                quality_info=quality_info,
+                anomaly_detected=anomaly_detected,
+                anomaly_summary=anomaly_summary,
+                ml_output=experimental_ml_output,
+                assessment_id=assessment.id,
+                risk_score=risk_score,
+                recommended_action=primary_action,
+                is_simulated=is_simulated,
+                demo_scenario=demo_scenario,
+                now=assessed_at,
             )
-
-            cooldown_cutoff = assessed_at - timedelta(minutes=settings.alert_cooldown_minutes)
-            candidate_alerts = (
-                db.query(EnvironmentalAlert)
-                .filter(
-                    EnvironmentalAlert.category == alert_cat,
-                    EnvironmentalAlert.is_simulated.is_(is_simulated),
-                    EnvironmentalAlert.demo_scenario == demo_scenario,
-                    EnvironmentalAlert.detected_at >= cooldown_cutoff,
-                )
-                .all()
-            )
-            duplicate_exists = any(
-                a.status == "active"
-                or (
-                    a.latitude is not None
-                    and a.longitude is not None
-                    and haversine_km(latitude, longitude, a.latitude, a.longitude) <= 15.0
-                )
-                for a in candidate_alerts
-            )
-
-            if not duplicate_exists:
-                generated_alert = EnvironmentalAlert(
-                    assessment_id=assessment.id,
-                    title=(
-                        f"[DEMO] {alert_title}"
-                        if is_simulated
-                        else (f"[UNCERTAIN] {alert_title}" if is_uncertain else alert_title)
-                    ),
-                    location_name=location_name,
-                    latitude=latitude,
-                    longitude=longitude,
-                    severity=risk_category if risk_category in ("HIGH", "CRITICAL") else "HIGH",
-                    category=alert_cat,
-                    explanation=alert_expl,
-                    recommended_action=primary_action,
-                    status="active",
-                    source_type=(
-                        "ai_anomaly_engine" if anomaly_detected else "automated_threshold"
-                    ),
-                    verification_status=alert_ver_status,
-                    expires_at=assessed_at + timedelta(hours=settings.alert_expiry_hours),
-                    is_uncertain=is_uncertain,
-                    uncertainty_reason=uncertainty_note,
-                    is_simulated=is_simulated,
-                    demo_scenario=demo_scenario,
-                    detected_at=assessed_at,
-                )
-                db.add(generated_alert)
+            generated_alert = alert_generation_meta.get("primary_alert")
 
         db.commit()
         if generated_alert is not None:
@@ -1359,6 +1303,7 @@ def evaluate_environmental_risk(
         "recommended_action": primary_action,
         "recommendations": recs,
         "generated_alert": generated_alert,
+        "alerts_created_count": len(alert_generation_meta.get("created_alerts") or []),
         "is_simulated": is_simulated,
         "assessed_at": assessed_at,
     }

@@ -5,18 +5,24 @@ and `data_quality="simulated"` so it is never confused with real-time observatio
 """
 
 from datetime import timedelta
+import threading
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from ..config import get_settings
 from ..models import (
     EnvironmentalAlert,
     EnvironmentalMeasurement,
     HazardReport,
     MonitoringStation,
+    RiskAssessment,
 )
 from ..utils import to_iso_utc, utc_now
 from .cpcb_aqi import compute_cpcb_from_hourly_history
+
+_DEMO_SYNC_LOCK = threading.RLock()
 
 DEMO_SCENARIOS: Dict[str, Dict[str, Any]] = {
     "normal": {
@@ -380,11 +386,14 @@ def set_active_demo_scenario(scenario_id: str) -> str:
     global _ACTIVE_DEMO_SCENARIO
     if scenario_id not in DEMO_SCENARIOS:
         raise ValueError(f"Unknown demo scenario: {scenario_id}")
-    _ACTIVE_DEMO_SCENARIO = scenario_id
+    with _DEMO_SYNC_LOCK:
+        _ACTIVE_DEMO_SCENARIO = scenario_id
     return _ACTIVE_DEMO_SCENARIO
 
 
 def list_demo_scenarios() -> List[Dict[str, Any]]:
+    with _DEMO_SYNC_LOCK:
+        active = _ACTIVE_DEMO_SCENARIO
     return [
         {
             "id": cfg["id"],
@@ -392,7 +401,7 @@ def list_demo_scenarios() -> List[Dict[str, Any]]:
             "badge": cfg["badge"],
             "description": cfg["description"],
             "summary": cfg["current"],
-            "active": cfg["id"] == _ACTIVE_DEMO_SCENARIO,
+            "active": cfg["id"] == active,
         }
         for cfg in DEMO_SCENARIOS.values()
     ]
@@ -511,6 +520,25 @@ def sync_demo_scenario_records(
     force_reset: bool = False,
 ) -> Dict[str, Any]:
     """Ensure simulated records exist in SQLite without wiping user actions on GET reads."""
+    with _DEMO_SYNC_LOCK:
+        return _sync_demo_scenario_records_locked(
+            db=db,
+            scenario_id=scenario_id,
+            location_name=location_name,
+            lat=lat,
+            lon=lon,
+            force_reset=force_reset,
+        )
+
+
+def _sync_demo_scenario_records_locked(
+    db: Session,
+    scenario_id: str,
+    location_name: str,
+    lat: float,
+    lon: float,
+    force_reset: bool = False,
+) -> Dict[str, Any]:
     if scenario_id not in DEMO_SCENARIOS:
         scenario_id = "normal"
     set_active_demo_scenario(scenario_id)
@@ -537,8 +565,12 @@ def sync_demo_scenario_records(
         and abs(existing_station.latitude - lat) < 0.01
         and abs(existing_station.longitude - lon) < 0.01
     )
+    is_unavailable = scenario_id == "stale_or_unavailable" or cfg["current"].get("aqi") is None
+    already_synced = (
+        same_location and (is_unavailable or existing_measurements_count >= 20)
+    )
 
-    if not force_reset and same_location and existing_measurements_count >= 20:
+    if not force_reset and already_synced:
         latest_m = (
             db.query(EnvironmentalMeasurement)
             .filter(
@@ -591,8 +623,23 @@ def sync_demo_scenario_records(
             metadata_json={"scenario": scenario_id, "observation_type": "simulated_demo"},
             last_seen_at=now,
         )
-        db.add(station)
-        db.flush()
+        try:
+            db.add(station)
+            db.flush()
+        except IntegrityError:
+            db.rollback()
+            station = (
+                db.query(MonitoringStation)
+                .filter(MonitoringStation.external_id == ext_id)
+                .first()
+            )
+            if not station:
+                raise
+            station.latitude = lat
+            station.longitude = lon
+            station.city = location_name
+            station.name = f"[DEMO] {location_name} Primary Sensor Node"
+            station.last_seen_at = now
     else:
         station.latitude = lat
         station.longitude = lon
@@ -673,6 +720,90 @@ def sync_demo_scenario_records(
         "series": series,
         "reports": created_reports,
     }
+
+
+def ensure_demo_scenario_seeded(
+    db: Session,
+    scenario_id: str,
+    include_risk: bool = False,
+) -> None:
+    """Ensure a demo scenario has initial simulated measurements/reports (and alerts/recs when requested)."""
+    chosen = scenario_id if scenario_id in DEMO_SCENARIOS else get_active_demo_scenario()
+    settings = get_settings()
+    with _DEMO_SYNC_LOCK:
+        has_station = (
+            db.query(MonitoringStation.id)
+            .filter(MonitoringStation.external_id == f"demo-station-{chosen}")
+            .first()
+        )
+        has_meas = (
+            db.query(EnvironmentalMeasurement.id)
+            .filter(
+                EnvironmentalMeasurement.is_simulated.is_(True),
+                EnvironmentalMeasurement.demo_scenario == chosen,
+            )
+            .first()
+        )
+        loc_name = settings.default_location_name
+        lat = settings.default_latitude
+        lon = settings.default_longitude
+        synced = None
+        if not has_station or (chosen != "stale_or_unavailable" and not has_meas):
+            synced = sync_demo_scenario_records(
+                db, chosen, loc_name, lat, lon, force_reset=False
+            )
+
+        if include_risk and chosen != "stale_or_unavailable":
+            has_risk = (
+                db.query(RiskAssessment.id)
+                .filter(
+                    RiskAssessment.is_simulated.is_(True),
+                    RiskAssessment.demo_scenario == chosen,
+                )
+                .first()
+            )
+            if not has_risk:
+                from ..ml.risk_engine import evaluate_environmental_risk
+
+                if synced is None:
+                    synced = sync_demo_scenario_records(
+                        db, chosen, loc_name, lat, lon, force_reset=False
+                    )
+                telemetry = build_demo_environmental_payload(chosen, loc_name, lat, lon)
+                summary = telemetry.get("summary") or {}
+                evaluate_environmental_risk(
+                    db=db,
+                    location_name=loc_name,
+                    latitude=lat,
+                    longitude=lon,
+                    aqi=summary.get("aqi"),
+                    pm25=summary.get("pm25"),
+                    pm10=summary.get("pm10"),
+                    no2=summary.get("no2"),
+                    so2=summary.get("so2"),
+                    o3=summary.get("o3"),
+                    temperature_c=summary.get("temperature_c"),
+                    humidity_pct=summary.get("humidity_pct"),
+                    wind_speed_kmh=summary.get("wind_speed_kmh"),
+                    wind_direction_deg=summary.get("wind_direction_deg"),
+                    apparent_temp_c=summary.get("apparent_temp_c"),
+                    co_mg_m3=summary.get("co_mg_m3"),
+                    precipitation_mm=summary.get("precipitation_mm"),
+                    precip_24h_mm=summary.get("precip_24h_mm"),
+                    forecast_precip_24h_mm=summary.get("forecast_precip_24h_mm"),
+                    weather_condition=summary.get("weather_condition"),
+                    cpcb_aqi=summary.get("cpcb_aqi"),
+                    firms_fires=(telemetry.get("firms") or {}).get("fires") or [],
+                    quality_info=telemetry.get("quality"),
+                    aq_forecast=(telemetry.get("air_quality") or {}).get("hourly_forecast") or [],
+                    weather_forecast=(telemetry.get("weather") or {}).get("hourly_forecast") or [],
+                    is_simulated=True,
+                    demo_scenario=chosen,
+                    measurement_id=synced["latest_measurement"].id if synced.get("latest_measurement") else None,
+                    station_id=synced["station"].id if synced.get("station") else None,
+                    persist=True,
+                    auto_alert=True,
+                )
 
 
 def build_demo_environmental_payload(

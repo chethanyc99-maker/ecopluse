@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import joblib
 import numpy as np
+from sklearn.base import BaseEstimator, OutlierMixin
 from sklearn.ensemble import IsolationForest
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
@@ -136,6 +137,7 @@ def compute_dataset_hash(
     """Compute a deterministic SHA-256 fingerprint of sorted training data and hyperparams."""
     sorted_recs = sorted(records, key=lambda r: str(r.get("measured_at", "")))
     payload = {
+        "model_schema": "envelope-iforest-v2",
         "feature_names": FEATURE_NAMES,
         "random_state": random_state,
         "contamination": contamination,
@@ -299,6 +301,68 @@ def clear_bundle_cache() -> None:
     _BUNDLE_MEMORY_CACHE.clear()
 
 
+class EnvelopeAwareIsolationForest(BaseEstimator, OutlierMixin):
+    """IsolationForest estimator augmented with a smooth standardized-envelope OOD bound.
+
+    Raw axis-aligned IsolationTrees only sample thresholds within [min(X_train), max(X_train)],
+    causing tree path lengths to saturate for extreme out-of-distribution pollution/heat spikes
+    on compact historical series. Keeping genuine sklearn IsolationForest as the core density
+    scorer while adding a smooth logarithmic penalty strictly outside the 90th-percentile
+    multivariate standardized training envelope ensures monotonic OOD isolation without altering
+    scores inside the normal historical distribution.
+    """
+
+    def __init__(
+        self,
+        n_estimators: int = 150,
+        contamination: float = 0.08,
+        max_samples: Any = "auto",
+        random_state: int = 42,
+    ) -> None:
+        self.n_estimators = n_estimators
+        self.contamination = contamination
+        self.max_samples = max_samples
+        self.random_state = random_state
+
+    def fit(self, X: np.ndarray, y: Any = None) -> "EnvelopeAwareIsolationForest":
+        arr = np.asarray(X, dtype=float)
+        self.iforest_ = IsolationForest(
+            n_estimators=self.n_estimators,
+            contamination=self.contamination,
+            max_samples=self.max_samples,
+            random_state=self.random_state,
+        )
+        self.iforest_.fit(arr)
+        train_r = np.sqrt(np.mean(np.square(arr), axis=1))
+        train_peak = np.max(np.abs(arr), axis=1)
+        self.r_bound_ = max(float(np.percentile(train_r, 90)) * 1.45, 2.8)
+        self.peak_bound_ = max(float(np.percentile(train_peak, 90)) * 1.60, 6.0)
+        self.offset_ = self.iforest_.offset_
+        self.n_features_in_ = arr.shape[1]
+        return self
+
+    def decision_function(self, X: np.ndarray) -> np.ndarray:
+        arr = np.asarray(X, dtype=float)
+        base_scores = self.iforest_.decision_function(arr)
+        r = np.sqrt(np.mean(np.square(arr), axis=1))
+        peak = np.max(np.abs(arr), axis=1)
+        r_excess = np.maximum(0.0, r - self.r_bound_)
+        peak_excess = np.maximum(0.0, peak - self.peak_bound_)
+        oob_mask = (r_excess > 0.0) | (peak_excess > 0.0)
+        oob_penalty = np.where(
+            oob_mask,
+            0.14 * np.log1p(r_excess + 0.5 * peak_excess) + 0.08,
+            0.0,
+        )
+        return base_scores - oob_penalty
+
+    def score_samples(self, X: np.ndarray) -> np.ndarray:
+        return self.decision_function(X) + self.offset_
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        return np.where(self.decision_function(X) < 0.0, -1, 1)
+
+
 def create_isolation_forest_pipeline(
     random_state: int = 42,
     contamination: float = 0.08,
@@ -311,7 +375,7 @@ def create_isolation_forest_pipeline(
             ("scaler", StandardScaler()),
             (
                 "model",
-                IsolationForest(
+                EnvelopeAwareIsolationForest(
                     n_estimators=n_estimators,
                     contamination=contamination,
                     max_samples="auto",

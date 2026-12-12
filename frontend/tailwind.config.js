@@ -1,16 +1,28 @@
 /** @type {import('tailwindcss').Config} */
 export default {
+  darkMode: "class",
   content: ["./index.html", "./src/**/*.{js,ts,jsx,tsx}"],
   theme: {
     extend: {
       colors: {
         forest: {
-          950: "#020b08",
-          900: "#061510",
-          850: "#091f18",
-          800: "#0e2b21",
-          700: "#153d30",
-          600: "#1e5644",
+          950: "#071512",
+          900: "#0B1B17",
+          850: "#10231E",
+          800: "#142B25",
+          700: "#1B3A32",
+          600: "#244D42",
+        },
+        ep: {
+          bg: "#071512",
+          card: "#10231E",
+          recessed: "#0B1B17",
+          green: "#18C995",
+          teal: "#36BFC4",
+          warn: "#F4B942",
+          danger: "#F06464",
+          text: "#E8F5EF",
+          muted: "#91AAA0",
         },
       },
       fontFamily: {
@@ -18,9 +30,9 @@ export default {
         mono: ['"JetBrains Mono"', "ui-monospace", "SFMono-Regular", "monospace"],
       },
       boxShadow: {
-        glass: "0 18px 45px -15px rgba(0, 0, 0, 0.65), inset 0 1px 0 0 rgba(167, 243, 208, 0.08)",
-        "glow-emerald": "0 0 28px -6px rgba(16, 185, 129, 0.4)",
-        "glow-cyan": "0 0 28px -6px rgba(6, 182, 212, 0.38)",
+        glass: "0 12px 32px -10px rgba(0, 0, 0, 0.48), inset 0 1px 0 0 rgba(232, 245, 239, 0.06)",
+        "glow-emerald": "0 8px 20px -6px rgba(24, 201, 149, 0.25)",
+        "glow-cyan": "0 8px 20px -6px rgba(54, 191, 196, 0.25)",
       },
       animation: {
         "pulse-slow": "pulse 3.2s cubic-bezier(0.4, 0, 0.6, 1) infinite",

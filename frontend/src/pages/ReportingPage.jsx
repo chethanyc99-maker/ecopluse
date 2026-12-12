@@ -12,6 +12,7 @@ import {
   Search,
   Send,
   ShieldAlert,
+  Thermometer,
   Upload,
   Waves,
   Wind,
@@ -46,6 +47,7 @@ const CATEGORY_ICONS = {
   dust_pollution: Wind,
   stagnant_water: Droplets,
   flooding: Waves,
+  excessive_heat: Thermometer,
   industrial_pollution: Factory,
   other: ShieldAlert,
 };
@@ -87,7 +89,7 @@ export default function ReportingPage({
     category: "waste_burning",
     title: "",
     description: "",
-    location_name: location.name,
+    location_name: location.displayName || location.name,
     latitude: String(location.latitude),
     longitude: String(location.longitude),
     severity: "high",
@@ -96,15 +98,16 @@ export default function ReportingPage({
   const [imageFile, setImageFile] = useState(null);
   const [imagePreview, setImagePreview] = useState(null);
   const fileInputRef = useRef(null);
+  const reportsAbortRef = useRef(null);
 
   useEffect(() => {
     setForm((prev) => ({
       ...prev,
-      location_name: location.name,
+      location_name: location.displayName || location.name,
       latitude: String(location.latitude),
       longitude: String(location.longitude),
     }));
-  }, [location.name, location.latitude, location.longitude]);
+  }, [location.displayName, location.name, location.latitude, location.longitude]);
 
   useEffect(() => {
     return () => {
@@ -113,29 +116,52 @@ export default function ReportingPage({
   }, [imagePreview]);
 
   const loadReports = async () => {
+    if (reportsAbortRef.current) reportsAbortRef.current.abort();
+    const controller = new AbortController();
+    reportsAbortRef.current = controller;
     setLoading(true);
     setError(null);
     try {
-      const res = await api.getReports({
-        verification_status: statusFilter,
-        search: searchQuery.trim() || undefined,
-        mode,
-        scenario: mode === "demo" ? scenario : undefined,
-      });
-      setReports(res);
+      const res = await api.getNearbyReports(
+        {
+          latitude: location.latitude,
+          longitude: location.longitude,
+          radius_km: location.radiusKm || 10,
+          verification_status: statusFilter,
+          search: searchQuery.trim() || undefined,
+          mode,
+          scenario: mode === "demo" ? scenario : undefined,
+        },
+        { signal: controller.signal }
+      );
+      if (controller.signal.aborted) return;
+      setReports(Array.isArray(res) ? res : res?.reports || []);
     } catch (err) {
+      if (err?.name === "AbortError" || controller.signal.aborted) return;
       setError(err.message);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
   };
 
   useEffect(() => {
     const timer = setTimeout(() => {
       loadReports();
-    }, 250);
-    return () => clearTimeout(timer);
-  }, [statusFilter, searchQuery, mode, scenario, refreshKey]);
+    }, 200);
+    return () => {
+      clearTimeout(timer);
+      reportsAbortRef.current?.abort();
+    };
+  }, [
+    location.latitude,
+    location.longitude,
+    location.radiusKm,
+    statusFilter,
+    searchQuery,
+    mode,
+    scenario,
+    refreshKey,
+  ]);
 
   const handleFileChange = (e) => {
     const file = e.target.files?.[0] || null;
@@ -561,7 +587,7 @@ export default function ReportingPage({
                         </span>
                       )}
                     </div>
-                    <h3 className="text-sm font-bold text-white">{rep.title}</h3>
+                    <h3 className="text-sm font-bold text-[#E8F5EF]">{rep.title}</h3>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -570,7 +596,7 @@ export default function ReportingPage({
                         <button
                           type="button"
                           onClick={() => handleVerify(rep.id, "verified")}
-                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/20 border border-emerald-400/40 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/30"
+                          className="inline-flex items-center gap-1 rounded-lg bg-[#18C995]/15 border border-[#18C995]/40 px-2.5 py-1 text-xs font-semibold text-[#18C995] transition hover:bg-[#18C995]/25"
                         >
                           <CheckCircle2 className="h-3.5 w-3.5" />
                           Verify
@@ -580,7 +606,7 @@ export default function ReportingPage({
                       <button
                         type="button"
                         onClick={() => handleVerify(rep.id, "resolved")}
-                        className="inline-flex items-center gap-1 rounded-lg bg-sky-500/20 border border-sky-400/40 px-2.5 py-1 text-[11px] font-semibold text-sky-200 transition hover:bg-sky-500/30"
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#36BFC4]/15 border border-[#36BFC4]/40 px-2.5 py-1 text-xs font-semibold text-[#36BFC4] transition hover:bg-[#36BFC4]/25"
                       >
                         <CheckCircle2 className="h-3.5 w-3.5" />
                         Resolve
@@ -590,7 +616,7 @@ export default function ReportingPage({
                       <button
                         type="button"
                         onClick={() => handleVerify(rep.id, "under_review")}
-                        className="inline-flex items-center gap-1 rounded-lg bg-cyan-500/15 border border-cyan-400/35 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 transition hover:bg-cyan-500/25"
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#36BFC4]/10 border border-[#36BFC4]/35 px-2.5 py-1 text-xs font-semibold text-[#36BFC4] transition hover:bg-[#36BFC4]/20"
                       >
                         <Clock className="h-3.5 w-3.5" />
                         Under Review
@@ -600,7 +626,7 @@ export default function ReportingPage({
                       <button
                         type="button"
                         onClick={() => handleVerify(rep.id, "rejected")}
-                        className="inline-flex items-center gap-1 rounded-lg bg-red-500/15 border border-red-400/35 px-2.5 py-1 text-[11px] font-semibold text-red-200 transition hover:bg-red-500/25"
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#F06464]/15 border border-[#F06464]/40 px-2.5 py-1 text-xs font-semibold text-[#F06464] transition hover:bg-[#F06464]/25"
                       >
                         <XCircle className="h-3.5 w-3.5" />
                         Reject
@@ -609,19 +635,19 @@ export default function ReportingPage({
                   </div>
                 </div>
 
-                <p className="text-xs text-emerald-100/85 leading-relaxed">{rep.description}</p>
+                <p className="text-xs sm:text-[13px] text-[#E8F5EF] leading-relaxed">{rep.description}</p>
 
                 {rep.image_path && (
                   <img
                     src={resolveAssetUrl(rep.image_path)}
                     alt={rep.title}
-                    className="h-36 w-full max-w-xs object-cover rounded-xl border border-emerald-400/25"
+                    className="h-36 w-full max-w-xs object-cover rounded-xl border border-emerald-500/25"
                   />
                 )}
 
-                <div className="flex flex-wrap items-center gap-4 text-[11px] text-emerald-200/60">
+                <div className="flex flex-wrap items-center gap-4 text-xs text-[#91AAA0]">
                   <span className="inline-flex items-center gap-1">
-                    <MapPin className="h-3.5 w-3.5 text-cyan-300" />
+                    <MapPin className="h-3.5 w-3.5 text-[#36BFC4]" />
                     {rep.location_name} ({rep.latitude.toFixed(4)}, {rep.longitude.toFixed(4)})
                   </span>
                   <span>By: {rep.reporter_name}</span>

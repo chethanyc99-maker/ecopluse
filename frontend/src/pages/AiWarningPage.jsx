@@ -87,6 +87,7 @@ export default function AiWarningPage({
   location,
   mode,
   scenario,
+  refreshKey = 0,
   initialAssessment,
   onAssessmentComplete,
   notify,
@@ -112,11 +113,16 @@ export default function AiWarningPage({
   });
 
   useEffect(() => {
-    if (initialAssessment) {
+    if (
+      initialAssessment &&
+      Boolean(initialAssessment.is_simulated) === (mode === "demo")
+    ) {
       setAssessment(initialAssessment);
       setLoading(false);
+    } else if (!initialAssessment) {
+      setAssessment(null);
     }
-  }, [initialAssessment]);
+  }, [initialAssessment, mode]);
 
   const loadPipelineDiagnostics = async () => {
     try {
@@ -139,11 +145,15 @@ export default function AiWarningPage({
   const runCurrentScan = async () => {
     setAnalyzing(true);
     setError(null);
+    if (!assessment) {
+      setLoading(true);
+    }
     try {
       const res = await api.analyzeRisk({
-        location_name: location.name,
+        location_name: location.displayName || location.name,
         latitude: location.latitude,
         longitude: location.longitude,
+        radius_km: location.radiusKm || 10,
         use_latest_if_omitted: true,
         persist: true,
         auto_alert: true,
@@ -189,10 +199,13 @@ export default function AiWarningPage({
 
   useEffect(() => {
     loadPipelineDiagnostics();
-    if (!initialAssessment) {
+    if (
+      !initialAssessment ||
+      Boolean(initialAssessment.is_simulated) !== (mode === "demo")
+    ) {
       runCurrentScan();
     }
-  }, [location.latitude, location.longitude, mode, scenario]);
+  }, [location.latitude, location.longitude, location.radiusKm, mode, scenario, refreshKey]);
 
   const handleCustomAnalyze = async (e) => {
     e.preventDefault();
@@ -223,9 +236,10 @@ export default function AiWarningPage({
     setError(null);
     try {
       const res = await api.analyzeRisk({
-        location_name: location.name,
+        location_name: location.displayName || location.name,
         latitude: location.latitude,
         longitude: location.longitude,
+        radius_km: location.radiusKm || 10,
         aqi,
         pm25,
         pm10,
@@ -579,15 +593,57 @@ export default function AiWarningPage({
             </SectionCard>
           </div>
 
-          {/* 4-Domain Risk Breakdown & Separated Future Forecast Outlook */}
+          {/* Clear Risk Explanation Panel ("Why This Risk Assessment Was Generated") */}
+          <SectionCard
+            title="Why This Risk Assessment Was Generated"
+            icon={Info}
+            subtitle={`Location: ${assessment.location_name || location.displayName || location.name} • Assessed ${formatTimestamp(assessment.assessed_at)}`}
+          >
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 text-xs">
+              <div className="lg:col-span-8 liquid-glass-subcard rounded-xl p-4 space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <RiskBadge level={assessment.risk_category || "INSUFFICIENT_DATA"} />
+                  <span className="font-semibold text-[#E8F5EF]">
+                    {assessment.insufficient_evidence
+                      ? "Insufficient Evidence to Compute Numerical Score"
+                      : `Composite Score: ${Math.round(assessment.risk_score ?? 0)}/100`}
+                  </span>
+                </div>
+                <p className="text-xs sm:text-[13px] text-[#E8F5EF] leading-relaxed">
+                  {assessment.anomaly_summary ||
+                    "Combined deterministic domain evaluation across particulates, heat stress, combustion/fire detections, and surface drainage context."}
+                </p>
+                <div className="pt-1 text-xs text-[#91AAA0]">
+                  <strong className="text-[#18C995]">Recommended Response: </strong>
+                  {assessment.recommended_action}
+                </div>
+              </div>
+              <div className="lg:col-span-4 liquid-glass-subcard rounded-xl p-4 space-y-2">
+                <div className="text-xs font-semibold text-[#E8F5EF]">Evidence &amp; Data Quality</div>
+                <div className="font-mono text-sm font-bold text-[#36BFC4]">
+                  {assessment.evidence_quality?.data_quality_score !== undefined
+                    ? `${Math.round(assessment.evidence_quality.data_quality_score)}/100 Quality`
+                    : `${sampleCount} Historical Baseline Samples`}
+                </div>
+                <p className="text-xs text-[#91AAA0] leading-relaxed">
+                  {assessment.evidence_quality?.freshness_label ||
+                    (assessment.evidence_quality?.has_physical_station
+                      ? "Includes physical station telemetry"
+                      : "Modeled grid + hyperlocal reports")}
+                </p>
+              </div>
+            </div>
+          </SectionCard>
+
+          {/* 5-Domain Explainable Environmental Risk Cards + Separated Forecast Outlook */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
             <SectionCard
-              title="5-Domain Explainable Environmental Assessments"
+              title="5-Domain Explainable Environmental Risk Intelligence"
               icon={ShieldCheck}
-              subtitle="Independent domain engines for air pollution, extreme heat, fire/smoke, water stagnation, and flood risk"
+              subtitle="Category, risk level, justified score, evidence, contributing factors, data quality, and recommendations"
               className="xl:col-span-8"
             >
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {[
                   { key: "air_pollution", label: "Air Pollution", icon: Wind },
                   { key: "extreme_heat", label: "Extreme Heat", icon: Thermometer },
@@ -597,33 +653,64 @@ export default function AiWarningPage({
                 ].map(({ key, label, icon: DomIcon }) => {
                   const dom = domainAssessments[key];
                   if (!dom) return null;
-                  const noScore = dom.score === null || dom.score === undefined || dom.insufficient_evidence;
+                  const noScore =
+                    dom.score === null || dom.score === undefined || dom.insufficient_evidence;
+                  const matchedRec = (assessment.recommendations || []).find(
+                    (rec) => rec.category === key || rec.category === "air_pollution" && key === "air_pollution"
+                  );
                   return (
                     <div
                       key={key}
-                      className="rounded-xl border border-emerald-400/15 bg-forest-950/75 p-3.5 space-y-2"
+                      className="liquid-glass-subcard rounded-xl p-4 space-y-3 border border-emerald-500/15"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1.5 text-xs font-bold text-white">
-                          <DomIcon className="h-4 w-4 text-cyan-300" />
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="inline-flex items-center gap-2 text-sm font-bold text-[#E8F5EF]">
+                          <DomIcon className="h-4 w-4 text-[#36BFC4]" />
                           {dom.title || label}
                         </span>
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono text-sm font-extrabold text-white">
-                            {noScore ? "—" : Math.round(dom.score)}
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-mono text-sm font-extrabold text-[#E8F5EF]">
+                            {noScore ? "N/A" : `${Math.round(dom.score)}/100`}
                           </span>
-                          <RiskBadge level={dom.category || "LOW"} />
+                          <RiskBadge level={dom.category || "INSUFFICIENT_DATA"} />
                         </div>
                       </div>
-                      <div className="text-[11px] text-cyan-200/90">
-                        Primary driver: {dom.primary_driver}
+
+                      <div className="rounded-lg bg-[#071512]/75 px-3 py-2 text-xs">
+                        <span className="font-semibold text-[#36BFC4]">Primary Evidence: </span>
+                        <span className="text-[#E8F5EF]">{dom.primary_driver}</span>
                       </div>
-                      <div className="space-y-1 border-t border-emerald-500/15 pt-1.5">
-                        {(dom.factors || []).slice(0, 2).map((f, idx) => (
-                          <div key={idx} className="text-[11px] text-emerald-100/75 leading-snug">
-                            <strong className="text-emerald-200">{f.factor}:</strong> {f.explanation}
+
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-semibold uppercase tracking-wider text-[#91AAA0]">
+                          Contributing Factors
+                        </div>
+                        {(dom.factors || []).map((f, idx) => (
+                          <div
+                            key={idx}
+                            className="rounded-lg bg-[#071512]/50 border border-emerald-500/10 p-2 text-xs leading-relaxed space-y-0.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-[#E8F5EF]">{f.factor}</span>
+                              <span className="font-mono text-[11px] text-[#18C995]">
+                                +{f.points} pts
+                              </span>
+                            </div>
+                            <div className="text-[#91AAA0]">{f.current_value} (base {f.baseline_value})</div>
+                            <div className="text-[#E8F5EF]/85">{f.explanation}</div>
                           </div>
                         ))}
+                      </div>
+
+                      <div className="border-t border-emerald-500/15 pt-2.5 space-y-1 text-xs">
+                        <div className="text-[#91AAA0]">
+                          <strong className="text-[#E8F5EF]">Data Quality:</strong>{" "}
+                          {dom.data_quality_note || "Checked with current stream"}
+                        </div>
+                        <div className="text-[#91AAA0]">
+                          <strong className="text-[#18C995]">Recommendation:</strong>{" "}
+                          {matchedRec?.action_text || assessment.recommended_action}
+                        </div>
                       </div>
                     </div>
                   );

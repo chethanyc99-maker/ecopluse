@@ -61,8 +61,8 @@ export default function RecommendationsPage({ mode, scenario, refreshKey }) {
 
   return (
     <div className="space-y-6 animate-fade-in">
-      <div className="rounded-2xl border border-emerald-400/25 bg-gradient-to-r from-forest-900 via-forest-900 to-emerald-950/50 p-4 sm:p-5 flex items-start gap-3.5">
-        <div className="rounded-xl border border-emerald-400/30 bg-emerald-500/10 p-2 text-emerald-300 shrink-0">
+      <div className="liquid-glass-card rounded-2xl p-4 sm:p-5 flex items-start gap-3.5">
+        <div className="liquid-glass-subcard rounded-xl p-2 text-emerald-300 shrink-0">
           <Info className="h-4 w-4" />
         </div>
         <p className="text-xs text-emerald-100/85 leading-relaxed">

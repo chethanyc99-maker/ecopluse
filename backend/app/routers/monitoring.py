@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from ..config import get_settings
 from ..database import get_db
 from ..ml.pipeline import FEATURE_NAMES
+from ..ml.predictive_engine import generate_predictive_risk_assessment
 from ..ml.risk_engine import MIN_TRAINING_SAMPLES, evaluate_environmental_risk
 from ..models import (
     AnomalyRecord,
@@ -29,22 +30,36 @@ from ..schemas import (
     MonitoringStationOut,
 )
 from ..security import enforce_read_rate_limit, enforce_write_rate_limit
+from ..services.alert_engine import (
+    evaluate_predictive_early_warning,
+    expire_outdated_alerts,
+)
+from ..services.background_monitor import get_background_monitor_status
 from ..services.cpcb_aqi import compute_cpcb_aqi
 from ..services.demo_service import (
     DEMO_SCENARIOS,
     build_demo_environmental_payload,
+    ensure_demo_scenario_seeded,
     get_active_demo_scenario,
     list_demo_scenarios,
     set_active_demo_scenario,
     sync_demo_scenario_records,
 )
 from ..services.external_apis import (
+    check_nasa_firms_mapkey_status,
     fetch_live_environmental_data,
     fetch_nasa_firms_fires,
     is_nasa_firms_configured,
+    parse_bbox_string,
     persist_live_telemetry,
 )
-from ..utils import ensure_utc_naive, to_iso_utc, utc_now
+from ..services.geo_service import (
+    compute_bounding_box,
+    geocode_location,
+    is_coordinates_in_india,
+    reverse_geocode_location,
+)
+from ..utils import ensure_utc_naive, haversine_km, to_iso_utc, utc_now
 
 router = APIRouter(tags=["Monitoring & Intelligence"])
 
@@ -164,6 +179,12 @@ def get_health(db: Session = Depends(get_db)) -> HealthResponse:
                 "source": settings.nasa_firms_source,
                 "status": "key_present" if is_nasa_firms_configured() else "unconfigured",
             },
+            "routing_provider": {
+                "configured": True,
+                "primary": "Google Routes API v2" if settings.google_routes_api_key else "OpenStreetMap OSRM",
+                "google_routes_configured": bool(settings.google_routes_api_key),
+                "public_transport_supported": bool(settings.google_routes_api_key),
+            },
         },
         timestamp=utc_now(),
     )
@@ -189,10 +210,40 @@ def calculate_cpcb_naqi(payload: CPCBComputeRequest) -> Dict[str, Any]:
     )
 
 
+@router.get("/location/geocode", dependencies=[Depends(enforce_read_rate_limit)])
+async def search_location_geocode(
+    q: str = Query(..., min_length=2, max_length=160, description="City, town, district, address, or landmark"),
+    limit: int = Query(default=6, ge=1, le=10),
+) -> Dict[str, Any]:
+    """Forward geocode any global city, town, neighborhood, address, or landmark."""
+    return await geocode_location(q, limit=limit)
+
+
+@router.get("/location/reverse-geocode", dependencies=[Depends(enforce_read_rate_limit)])
+async def lookup_reverse_geocode(
+    latitude: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    longitude: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    lat: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    lon: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+) -> Dict[str, Any]:
+    """Resolve WGS84 coordinates into a human-readable location label and jurisdiction."""
+    target_lat = latitude if latitude is not None else lat
+    target_lon = longitude if longitude is not None else lon
+    if target_lat is None or target_lon is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide latitude and longitude query parameters.",
+        )
+    return await reverse_geocode_location(target_lat, target_lon)
+
+
 @router.get("/environmental-data", dependencies=[Depends(enforce_read_rate_limit)])
 async def get_environmental_data(
     lat: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
     lon: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    latitude: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    longitude: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    radius_km: float = Query(default=10.0, ge=1.0, le=250.0),
     location: Optional[str] = Query(default=None, max_length=160),
     mode: str = Query(default="live", pattern="^(live|demo)$"),
     scenario: Optional[str] = Query(default=None),
@@ -201,17 +252,25 @@ async def get_environmental_data(
 ) -> Dict[str, Any]:
     """Fetch live Open-Meteo/OpenAQ/CPCB/FIRMS telemetry or explicitly labeled Demo telemetry."""
     settings = get_settings()
-    target_lat = lat if lat is not None else settings.default_latitude
-    target_lon = lon if lon is not None else settings.default_longitude
+    target_lat = latitude if latitude is not None else (lat if lat is not None else settings.default_latitude)
+    target_lon = longitude if longitude is not None else (lon if lon is not None else settings.default_longitude)
     target_loc = (location or settings.default_location_name).strip()
 
     if mode == "demo":
         chosen_scenario = scenario if scenario in DEMO_SCENARIOS else get_active_demo_scenario()
         sync_demo_scenario_records(db, chosen_scenario, target_loc, target_lat, target_lon)
-        return build_demo_environmental_payload(chosen_scenario, target_loc, target_lat, target_lon)
+        payload = build_demo_environmental_payload(chosen_scenario, target_loc, target_lat, target_lon)
+        payload["radius_km"] = float(radius_km)
+        payload["query_area"] = compute_bounding_box(target_lat, target_lon, float(radius_km))
+        payload["in_india"] = is_coordinates_in_india(target_lat, target_lon)
+        return payload
 
     telemetry = await fetch_live_environmental_data(
-        lat=target_lat, lon=target_lon, location_name=target_loc, force_refresh=refresh
+        lat=target_lat,
+        lon=target_lon,
+        location_name=target_loc,
+        force_refresh=refresh,
+        radius_km=float(radius_km),
     )
     if telemetry.get("status") == "available":
         try:
@@ -221,46 +280,239 @@ async def get_environmental_data(
     return telemetry
 
 
-@router.get("/firms", dependencies=[Depends(enforce_read_rate_limit)])
-async def get_nasa_firms_detections(
+@router.get("/environmental/weather", dependencies=[Depends(enforce_read_rate_limit)])
+async def get_environmental_weather(
+    latitude: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    longitude: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
     lat: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
     lon: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
-    west: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
-    south: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
-    east: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
-    north: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
-    day_range: int = Query(default=2, ge=1, le=5),
+    radius_km: float = Query(default=10.0, ge=1.0, le=250.0),
     location: Optional[str] = Query(default=None, max_length=160),
     mode: str = Query(default="live", pattern="^(live|demo)$"),
     scenario: Optional[str] = Query(default=None),
+    refresh: bool = Query(default=False),
+    db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Retrieve NASA FIRMS satellite thermal detections for a bounding box or location without exposing API keys."""
+    """Location-specific Open-Meteo weather observations, hourly forecast, and daily forecast."""
+    telemetry = await get_environmental_data(
+        lat=lat,
+        lon=lon,
+        latitude=latitude,
+        longitude=longitude,
+        radius_km=radius_km,
+        location=location,
+        mode=mode,
+        scenario=scenario,
+        refresh=refresh,
+        db=db,
+    )
+    return {
+        "location_name": telemetry.get("location_name"),
+        "latitude": telemetry.get("latitude"),
+        "longitude": telemetry.get("longitude"),
+        "radius_km": telemetry.get("radius_km", radius_km),
+        "query_area": telemetry.get("query_area"),
+        "mode": telemetry.get("mode", mode),
+        "is_simulated": telemetry.get("is_simulated", False),
+        "fetched_at": telemetry.get("fetched_at"),
+        "weather": telemetry.get("weather"),
+        "quality": telemetry.get("quality"),
+    }
+
+
+@router.get("/environmental/air-quality", dependencies=[Depends(enforce_read_rate_limit)])
+async def get_environmental_air_quality(
+    latitude: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    longitude: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    lat: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    lon: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    radius_km: float = Query(default=10.0, ge=1.0, le=250.0),
+    location: Optional[str] = Query(default=None, max_length=160),
+    mode: str = Query(default="live", pattern="^(live|demo)$"),
+    scenario: Optional[str] = Query(default=None),
+    refresh: bool = Query(default=False),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Location-specific air quality (Open-Meteo modeled + OpenAQ/CPCB ground stations)."""
+    telemetry = await get_environmental_data(
+        lat=lat,
+        lon=lon,
+        latitude=latitude,
+        longitude=longitude,
+        radius_km=radius_km,
+        location=location,
+        mode=mode,
+        scenario=scenario,
+        refresh=refresh,
+        db=db,
+    )
+    return {
+        "location_name": telemetry.get("location_name"),
+        "latitude": telemetry.get("latitude"),
+        "longitude": telemetry.get("longitude"),
+        "radius_km": telemetry.get("radius_km", radius_km),
+        "query_area": telemetry.get("query_area"),
+        "in_india": telemetry.get("in_india"),
+        "mode": telemetry.get("mode", mode),
+        "is_simulated": telemetry.get("is_simulated", False),
+        "fetched_at": telemetry.get("fetched_at"),
+        "air_quality": telemetry.get("air_quality"),
+        "openaq": telemetry.get("openaq"),
+        "cpcb": telemetry.get("cpcb"),
+        "cpcb_naqi": telemetry.get("cpcb_naqi"),
+        "quality": telemetry.get("quality"),
+    }
+
+
+@router.get("/environmental/risk", dependencies=[Depends(enforce_read_rate_limit)])
+async def get_environmental_risk(
+    latitude: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    longitude: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    lat: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    lon: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    radius_km: float = Query(default=10.0, ge=1.0, le=250.0),
+    location: Optional[str] = Query(default=None, max_length=160),
+    mode: str = Query(default="live", pattern="^(live|demo)$"),
+    scenario: Optional[str] = Query(default=None),
+    refresh: bool = Query(default=False),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Evaluate 5-domain hyperlocal environmental risk + ML anomaly detector for any selected location."""
+    overview = await get_dashboard(
+        lat=lat,
+        lon=lon,
+        latitude=latitude,
+        longitude=longitude,
+        radius_km=radius_km,
+        location=location,
+        mode=mode,
+        scenario=scenario,
+        refresh=refresh,
+        db=db,
+    )
+    return {
+        "location": overview.get("location"),
+        "radius_km": overview.get("radius_km", radius_km),
+        "query_area": overview.get("query_area"),
+        "mode": overview.get("mode"),
+        "is_simulated": overview.get("is_simulated"),
+        "quality": overview.get("quality"),
+        "risk_assessment": overview.get("risk_assessment"),
+        "recommendations": overview.get("recommendations", []),
+    }
+
+
+@router.get("/environmental/overview", dependencies=[Depends(enforce_read_rate_limit)])
+async def get_environmental_overview(
+    latitude: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    longitude: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    lat: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    lon: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    radius_km: float = Query(default=10.0, ge=1.0, le=250.0),
+    location: Optional[str] = Query(default=None, max_length=160),
+    mode: str = Query(default="live", pattern="^(live|demo)$"),
+    scenario: Optional[str] = Query(default=None),
+    refresh: bool = Query(default=False),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Semantic location-aware overview alias matching /api/dashboard."""
+    return await get_dashboard(
+        lat=lat,
+        lon=lon,
+        latitude=latitude,
+        longitude=longitude,
+        radius_km=radius_km,
+        location=location,
+        mode=mode,
+        scenario=scenario,
+        refresh=refresh,
+        db=db,
+    )
+
+
+async def _resolve_firms_endpoint_payload(
+    *,
+    bbox: Optional[str],
+    lat: Optional[float],
+    lon: Optional[float],
+    latitude: Optional[float] = None,
+    longitude: Optional[float] = None,
+    radius_km: Optional[float] = None,
+    west: Optional[float],
+    south: Optional[float],
+    east: Optional[float],
+    north: Optional[float],
+    source: Optional[str],
+    day_range: int,
+    refresh: bool,
+    location: Optional[str],
+    mode: str,
+    scenario: Optional[str],
+    default_to_bengaluru_bbox: bool,
+) -> Dict[str, Any]:
+    """Shared handler for /api/firms and /api/firms/detections supporting dynamic radius bbox, source, caching, and demo isolation."""
     settings = get_settings()
-    bbox_parts = (west, south, east, north)
-    has_any_bbox = any(v is not None for v in bbox_parts)
-    has_all_bbox = all(v is not None for v in bbox_parts)
-    if has_any_bbox and not has_all_bbox:
-        raise HTTPException(
-            status_code=400,
-            detail="Provide all four bounding box parameters: west, south, east, north.",
-        )
-    if has_all_bbox and (west >= east or south >= north):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid bounding box: ensure west < east and south < north.",
-        )
+    eff_lat = latitude if latitude is not None else lat
+    eff_lon = longitude if longitude is not None else lon
+    parsed_bbox: Optional[tuple[float, float, float, float]] = None
+    dynamic_geo_area: Optional[Dict[str, Any]] = None
+
+    if bbox is not None and bbox.strip():
+        try:
+            parsed_bbox = parse_bbox_string(bbox)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    else:
+        bbox_parts = (west, south, east, north)
+        has_any_bbox = any(v is not None for v in bbox_parts)
+        has_all_bbox = all(v is not None for v in bbox_parts)
+        if has_any_bbox and not has_all_bbox:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide all four bounding box parameters: west, south, east, north.",
+            )
+        if has_all_bbox:
+            assert west is not None and south is not None and east is not None and north is not None
+            if west >= east or south >= north:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid bounding box: ensure west < east and south < north.",
+                )
+            parsed_bbox = (round(west, 4), round(south, 4), round(east, 4), round(north, 4))
+        elif radius_km is not None or eff_lat is not None or eff_lon is not None:
+            calc_lat = eff_lat if eff_lat is not None else settings.default_latitude
+            calc_lon = eff_lon if eff_lon is not None else settings.default_longitude
+            calc_rad = float(radius_km) if radius_km is not None else 10.0
+            dynamic_geo_area = compute_bounding_box(calc_lat, calc_lon, calc_rad)
+            parsed_bbox = (
+                dynamic_geo_area["west"],
+                dynamic_geo_area["south"],
+                dynamic_geo_area["east"],
+                dynamic_geo_area["north"],
+            )
+        elif default_to_bengaluru_bbox:
+            parsed_bbox = parse_bbox_string(settings.nasa_firms_default_bbox)
 
     target_lat = (
-        lat
-        if lat is not None
-        else (round((south + north) / 2.0, 4) if has_all_bbox else settings.default_latitude)
+        eff_lat
+        if eff_lat is not None
+        else (
+            round((parsed_bbox[1] + parsed_bbox[3]) / 2.0, 4)
+            if parsed_bbox is not None
+            else settings.default_latitude
+        )
     )
     target_lon = (
-        lon
-        if lon is not None
-        else (round((west + east) / 2.0, 4) if has_all_bbox else settings.default_longitude)
+        eff_lon
+        if eff_lon is not None
+        else (
+            round((parsed_bbox[0] + parsed_bbox[2]) / 2.0, 4)
+            if parsed_bbox is not None
+            else settings.default_longitude
+        )
     )
     target_loc = (location or settings.default_location_name).strip()
+    eff_radius = float(radius_km) if radius_km is not None else 10.0
 
     if mode == "demo":
         chosen_scenario = scenario if scenario in DEMO_SCENARIOS else get_active_demo_scenario()
@@ -268,62 +520,192 @@ async def get_nasa_firms_detections(
             chosen_scenario, target_loc, target_lat, target_lon
         )
         demo_firms = dict(demo_payload.get("firms") or {})
+        box_w, box_s, box_e, box_n = (
+            parsed_bbox
+            if parsed_bbox is not None
+            else (
+                round(max(-180.0, target_lon - 0.45), 4),
+                round(max(-90.0, target_lat - 0.45), 4),
+                round(min(180.0, target_lon + 0.45), 4),
+                round(min(90.0, target_lat + 0.45), 4),
+            )
+        )
         demo_firms.setdefault(
             "bbox",
             {
-                "west": west if has_all_bbox else round(max(-180.0, target_lon - 0.45), 4),
-                "south": south if has_all_bbox else round(max(-90.0, target_lat - 0.45), 4),
-                "east": east if has_all_bbox else round(min(180.0, target_lon + 0.45), 4),
-                "north": north if has_all_bbox else round(min(90.0, target_lat + 0.45), 4),
+                "west": box_w,
+                "south": box_s,
+                "east": box_e,
+                "north": box_n,
+                "string": f"{box_w},{box_s},{box_e},{box_n}",
             },
         )
+        demo_firms.setdefault("query_bbox", demo_firms["bbox"]["string"])
+        demo_firms.setdefault("source", "DEMO_SIMULATOR")
         demo_firms.setdefault("day_range", day_range)
+        demo_firms.setdefault("requested_days", day_range)
+        demo_firms.setdefault("cached", False)
+        demo_firms.setdefault("fetched_at", demo_payload.get("fetched_at") or to_iso_utc(utc_now()))
+        demo_firms.setdefault("data_timestamp", demo_payload.get("fetched_at") or to_iso_utc(utc_now()))
+        demo_dets = demo_firms.get("fires") or []
+        demo_firms.setdefault("detections", demo_dets)
+        demo_firms.setdefault("records_count", len(demo_dets))
+        demo_firms.setdefault("count", len(demo_dets))
+        demo_firms.setdefault("error", None)
         demo_firms.setdefault(
             "limitations",
-            "SIMULATED DEMO DATA: Synthetic thermal hotspots for demonstration only.",
+            "SIMULATED DEMO DATA: Synthetic thermal hotspots kept strictly separate from live NASA FIRMS observations.",
         )
         demo_firms["mode"] = "demo"
         demo_firms["scenario"] = chosen_scenario
         demo_firms["location_name"] = target_loc
         demo_firms["latitude"] = target_lat
         demo_firms["longitude"] = target_lon
+        demo_firms["radius_km"] = eff_radius
+        demo_firms["query_area"] = dynamic_geo_area or compute_bounding_box(target_lat, target_lon, eff_radius)
         return demo_firms
 
     result = await fetch_nasa_firms_fires(
         lat=target_lat,
         lon=target_lon,
-        west=west,
-        south=south,
-        east=east,
-        north=north,
+        west=parsed_bbox[0] if parsed_bbox else None,
+        south=parsed_bbox[1] if parsed_bbox else None,
+        east=parsed_bbox[2] if parsed_bbox else None,
+        north=parsed_bbox[3] if parsed_bbox else None,
         day_range=day_range,
+        source=source,
+        radius_km=eff_radius if dynamic_geo_area is not None else None,
+        force_refresh=refresh,
     )
     result["mode"] = "live"
     result["location_name"] = target_loc
     result["latitude"] = target_lat
     result["longitude"] = target_lon
+    result["radius_km"] = eff_radius
+    if dynamic_geo_area is not None:
+        result["query_area"] = dynamic_geo_area
     return result
+
+
+@router.get("/firms/status", dependencies=[Depends(enforce_read_rate_limit)])
+async def get_nasa_firms_key_status() -> Dict[str, Any]:
+    """Verify NASA_FIRMS_MAP_KEY via official NASA FIRMS mapkey_status endpoint (never exposes key)."""
+    return await check_nasa_firms_mapkey_status()
+
+
+@router.get("/firms/detections", dependencies=[Depends(enforce_read_rate_limit)])
+async def get_nasa_firms_area_detections(
+    bbox: Optional[str] = Query(
+        default=None,
+        description="Optional explicit bounding box west,south,east,north",
+    ),
+    lat: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    lon: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    latitude: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    longitude: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    radius_km: Optional[float] = Query(default=None, ge=1.0, le=250.0),
+    west: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    south: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    east: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    north: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    source: Optional[str] = Query(default=None, pattern=r"^[A-Za-z0-9_]{3,40}$"),
+    day_range: Optional[int] = Query(default=None, ge=1, le=5),
+    days: Optional[int] = Query(default=None, ge=1, le=5),
+    refresh: bool = Query(default=False),
+    location: Optional[str] = Query(default=None, max_length=160),
+    mode: str = Query(default="live", pattern="^(live|demo)$"),
+    scenario: Optional[str] = Query(default=None),
+) -> Dict[str, Any]:
+    """Retrieve live NASA FIRMS thermal anomaly detections for dynamic location & radius_km or explicit bbox."""
+    chosen_days = days if days is not None else (day_range if day_range is not None else 2)
+    return await _resolve_firms_endpoint_payload(
+        bbox=bbox,
+        lat=lat,
+        lon=lon,
+        latitude=latitude,
+        longitude=longitude,
+        radius_km=radius_km,
+        west=west,
+        south=south,
+        east=east,
+        north=north,
+        source=source,
+        day_range=chosen_days,
+        refresh=refresh,
+        location=location,
+        mode=mode,
+        scenario=scenario,
+        default_to_bengaluru_bbox=True,
+    )
+
+
+@router.get("/firms", dependencies=[Depends(enforce_read_rate_limit)])
+async def get_nasa_firms_detections(
+    bbox: Optional[str] = Query(default=None),
+    lat: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    lon: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    latitude: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    longitude: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    radius_km: Optional[float] = Query(default=None, ge=1.0, le=250.0),
+    west: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    south: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    east: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    north: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    source: Optional[str] = Query(default=None, pattern=r"^[A-Za-z0-9_]{3,40}$"),
+    day_range: Optional[int] = Query(default=None, ge=1, le=5),
+    days: Optional[int] = Query(default=None, ge=1, le=5),
+    refresh: bool = Query(default=False),
+    location: Optional[str] = Query(default=None, max_length=160),
+    mode: str = Query(default="live", pattern="^(live|demo)$"),
+    scenario: Optional[str] = Query(default=None),
+) -> Dict[str, Any]:
+    """Retrieve NASA FIRMS satellite thermal detections for a dynamic location/radius or bbox."""
+    chosen_days = days if days is not None else (day_range if day_range is not None else 2)
+    return await _resolve_firms_endpoint_payload(
+        bbox=bbox,
+        lat=lat,
+        lon=lon,
+        latitude=latitude,
+        longitude=longitude,
+        radius_km=radius_km,
+        west=west,
+        south=south,
+        east=east,
+        north=north,
+        source=source,
+        day_range=chosen_days,
+        refresh=refresh,
+        location=location,
+        mode=mode,
+        scenario=scenario,
+        default_to_bengaluru_bbox=False,
+    )
 
 
 @router.get("/dashboard", dependencies=[Depends(enforce_read_rate_limit)])
 async def get_dashboard(
     lat: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
     lon: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    latitude: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    longitude: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    radius_km: float = Query(default=10.0, ge=1.0, le=250.0),
     location: Optional[str] = Query(default=None, max_length=160),
     mode: str = Query(default="live", pattern="^(live|demo)$"),
     scenario: Optional[str] = Query(default=None),
     refresh: bool = Query(default=False),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Unified overview dashboard payload with 4-domain risk, CPCB NAQI, freshness, and forecasts."""
+    """Unified overview dashboard payload with 5-domain risk, CPCB NAQI, freshness, and forecasts."""
     settings = get_settings()
-    target_lat = lat if lat is not None else settings.default_latitude
-    target_lon = lon if lon is not None else settings.default_longitude
+    target_lat = latitude if latitude is not None else (lat if lat is not None else settings.default_latitude)
+    target_lon = longitude if longitude is not None else (lon if lon is not None else settings.default_longitude)
     target_loc = (location or settings.default_location_name).strip()
     is_demo = mode == "demo"
     chosen_scenario = (
         scenario if scenario in DEMO_SCENARIOS else get_active_demo_scenario()
     ) if is_demo else None
+
+    geo_area = compute_bounding_box(target_lat, target_lon, float(radius_km))
 
     persisted_measurement: Optional[EnvironmentalMeasurement] = None
     if is_demo:
@@ -334,9 +716,16 @@ async def get_dashboard(
         telemetry = build_demo_environmental_payload(
             chosen_scenario or "normal", target_loc, target_lat, target_lon
         )
+        telemetry["radius_km"] = float(radius_km)
+        telemetry["query_area"] = geo_area
+        telemetry["in_india"] = is_coordinates_in_india(target_lat, target_lon)
     else:
         telemetry = await fetch_live_environmental_data(
-            lat=target_lat, lon=target_lon, location_name=target_loc, force_refresh=refresh
+            lat=target_lat,
+            lon=target_lon,
+            location_name=target_loc,
+            force_refresh=refresh,
+            radius_km=float(radius_km),
         )
         if telemetry.get("status") == "available":
             try:
@@ -369,6 +758,9 @@ async def get_dashboard(
         aqi=summary.get("aqi"),
         pm25=summary.get("pm25"),
         pm10=summary.get("pm10"),
+        no2=summary.get("no2"),
+        so2=summary.get("so2"),
+        o3=summary.get("o3"),
         temperature_c=summary.get("temperature_c"),
         humidity_pct=summary.get("humidity_pct"),
         wind_speed_kmh=summary.get("wind_speed_kmh"),
@@ -388,9 +780,31 @@ async def get_dashboard(
         demo_scenario=chosen_scenario,
         measurement_id=persisted_measurement.id if persisted_measurement else None,
         station_id=persisted_measurement.station_id if persisted_measurement else None,
+        radius_km=float(radius_km),
         persist=True,
         auto_alert=True,
     )
+
+    if has_telemetry and (is_demo or not (quality_info.get("freshness") or {}).get("is_stale")):
+        try:
+            pred_snap = generate_predictive_risk_assessment(
+                db=db,
+                telemetry=telemetry,
+                location_name=target_loc,
+                latitude=target_lat,
+                longitude=target_lon,
+                horizon_hours=6,
+                mode=mode,
+                scenario=chosen_scenario,
+                persist=False,
+            )
+            pred_alert = evaluate_predictive_early_warning(
+                db, predictive_result=pred_snap, radius_km=float(radius_km)
+            )
+            if pred_alert is not None:
+                db.commit()
+        except Exception:
+            db.rollback()
 
     # Observed 24h trend series (falls back to weather timeline if AQ feed alone failed)
     aq_hist = aq_obj.get("hourly_history") or []
@@ -506,23 +920,44 @@ async def get_dashboard(
                 }
             )
 
-    # Active alerts & recent hazard reports isolated cleanly by live vs demo
+    # Active alerts & recent hazard reports isolated cleanly by live vs demo + spatial radius in live mode
     alert_query = db.query(EnvironmentalAlert).filter(
         EnvironmentalAlert.is_simulated.is_(is_demo)
     )
     if is_demo and chosen_scenario:
         alert_query = alert_query.filter(EnvironmentalAlert.demo_scenario == chosen_scenario)
-    active_alerts = (
+    all_active_alerts = (
         alert_query.filter(EnvironmentalAlert.status == "active")
         .order_by(EnvironmentalAlert.detected_at.desc())
-        .limit(8)
+        .limit(50)
         .all()
+    )
+    max_alert_km = max(10.0, float(radius_km))
+    active_alerts = (
+        all_active_alerts[:8]
+        if is_demo
+        else [
+            a
+            for a in all_active_alerts
+            if a.latitude is None
+            or a.longitude is None
+            or haversine_km(target_lat, target_lon, a.latitude, a.longitude) <= max_alert_km
+        ][:8]
     )
 
     report_query = db.query(HazardReport).filter(HazardReport.is_simulated.is_(is_demo))
     if is_demo and chosen_scenario:
         report_query = report_query.filter(HazardReport.demo_scenario == chosen_scenario)
-    recent_reports = report_query.order_by(HazardReport.created_at.desc()).limit(6).all()
+    all_recent_reports = report_query.order_by(HazardReport.created_at.desc()).limit(60).all()
+    recent_reports = (
+        all_recent_reports[:6]
+        if is_demo
+        else [
+            r
+            for r in all_recent_reports
+            if haversine_km(target_lat, target_lon, r.latitude, r.longitude) <= max(float(radius_km), 2.0)
+        ][:6]
+    )
 
     # Risk History from persisted RiskAssessment records
     rh_query = db.query(RiskAssessment).filter(RiskAssessment.is_simulated.is_(is_demo))
@@ -589,7 +1024,11 @@ async def get_dashboard(
             "name": target_loc,
             "latitude": target_lat,
             "longitude": target_lon,
+            "radius_km": float(radius_km),
         },
+        "radius_km": float(radius_km),
+        "query_area": geo_area,
+        "in_india": is_coordinates_in_india(target_lat, target_lon),
         "telemetry_status": telemetry.get("status"),
         "quality": quality_info,
         "cpcb_naqi": cpcb_naqi,
@@ -665,12 +1104,24 @@ async def get_dashboard(
                 "id": a.id,
                 "title": a.title,
                 "location_name": a.location_name,
+                "latitude": a.latitude,
+                "longitude": a.longitude,
+                "distance_km": (
+                    round(haversine_km(target_lat, target_lon, a.latitude, a.longitude), 2)
+                    if a.latitude is not None and a.longitude is not None
+                    else None
+                ),
                 "severity": a.severity,
                 "category": a.category,
+                "alert_type": a.alert_type or "current_condition",
                 "explanation": a.explanation,
                 "recommended_action": a.recommended_action,
                 "status": a.status,
                 "source_type": a.source_type,
+                "data_source": a.data_source,
+                "risk_score": a.risk_score,
+                "verification_status": a.verification_status,
+                "expires_at": to_iso_utc(a.expires_at),
                 "is_uncertain": bool(a.is_uncertain),
                 "uncertainty_reason": a.uncertainty_reason,
                 "is_simulated": a.is_simulated,
@@ -777,6 +1228,9 @@ def get_monitoring_stations(
 async def get_risk_map(
     lat: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
     lon: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    latitude: Optional[float] = Query(default=None, ge=-90.0, le=90.0),
+    longitude: Optional[float] = Query(default=None, ge=-180.0, le=180.0),
+    radius_km: float = Query(default=10.0, ge=1.0, le=250.0),
     location: Optional[str] = Query(default=None, max_length=160),
     time_window: str = Query(default="all", pattern="^(all|1h|24h|7d)$"),
     mode: str = Query(default="live", pattern="^(live|demo)$"),
@@ -785,13 +1239,14 @@ async def get_risk_map(
 ) -> Dict[str, Any]:
     """Build hyperlocal layers for stations, interpolated estimates, fires, heat, and citizen reports."""
     settings = get_settings()
-    target_lat = lat if lat is not None else settings.default_latitude
-    target_lon = lon if lon is not None else settings.default_longitude
+    target_lat = latitude if latitude is not None else (lat if lat is not None else settings.default_latitude)
+    target_lon = longitude if longitude is not None else (lon if lon is not None else settings.default_longitude)
     target_loc = (location or settings.default_location_name).strip()
     is_demo = mode == "demo"
     chosen_scenario = (
         scenario if scenario in DEMO_SCENARIOS else get_active_demo_scenario()
     ) if is_demo else None
+    geo_area = compute_bounding_box(target_lat, target_lon, float(radius_km))
 
     if is_demo:
         sync_demo_scenario_records(
@@ -802,7 +1257,11 @@ async def get_risk_map(
         )
     else:
         telemetry = await fetch_live_environmental_data(
-            lat=target_lat, lon=target_lon, location_name=target_loc, force_refresh=False
+            lat=target_lat,
+            lon=target_lon,
+            location_name=target_loc,
+            force_refresh=False,
+            radius_km=float(radius_km),
         )
         if telemetry.get("status") == "available":
             try:
@@ -1007,12 +1466,18 @@ async def get_risk_map(
 
     # 3. Satellite Fire Detections (NASA FIRMS or Demo Fires)
     for fire in (telemetry.get("firms") or {}).get("fires") or []:
-        frp = fire.get("frp_mw")
+        frp = fire.get("frp") if fire.get("frp") is not None else fire.get("frp_mw")
         f_lvl = "CRITICAL" if (frp or 0) >= 25.0 else "HIGH"
+        acq_disp = (
+            f"{fire.get('acq_date')} {fire.get('acq_time_utc') or fire.get('acq_time') or ''} UTC".strip()
+            if fire.get("acq_date")
+            else fire.get("detected_at")
+        )
         markers.append(
             {
                 "id": fire["id"],
                 "marker_type": "fire_hotspot",
+                "layer_id": "fire_hotspot",
                 "observation_type": fire.get("observation_type", "satellite_detection"),
                 "is_estimate": False,
                 "location_name": f"{target_loc} Thermal Anomaly ({fire['distance_km']} km)",
@@ -1021,15 +1486,37 @@ async def get_risk_map(
                 "hazard_category": "active_fire_detection",
                 "risk_level": f_lvl,
                 "color": "red",
-                "title": f"{'[DEMO] ' if fire.get('is_simulated') else ''}Satellite Fire Hotspot ({fire.get('instrument', 'VIIRS')})",
-                "description": (
-                    f"Brightness: {fire.get('bright_ti4_k', 'N/A')} K | "
-                    f"FRP: {frp if frp is not None else 'N/A'} MW | Confidence: {fire.get('confidence', 'n')}"
+                "title": (
+                    "[DEMO] Simulated Thermal Hotspot"
+                    if fire.get("is_simulated")
+                    else f"NASA Satellite Thermal Anomaly ({fire.get('instrument', 'VIIRS')})"
                 ),
-                "is_verified": True,
-                "verification_status": "simulated_fire" if fire.get("is_simulated") else "satellite_detection",
+                "description": (
+                    f"Satellite thermal anomaly observation (NOT a confirmed fire). "
+                    f"Satellite: {fire.get('satellite', 'NOAA-20')} | "
+                    f"Acquired: {acq_disp or 'Unknown'} | "
+                    f"Confidence: {fire.get('confidence_label') or fire.get('confidence', 'n')} | "
+                    f"FRP: {frp if frp is not None else 'N/A'} MW"
+                ),
+                "acq_date": fire.get("acq_date"),
+                "acq_time": fire.get("acq_time"),
+                "acq_time_utc": fire.get("acq_time_utc"),
+                "satellite": fire.get("satellite"),
+                "instrument": fire.get("instrument"),
+                "confidence": fire.get("confidence"),
+                "confidence_label": fire.get("confidence_label"),
+                "frp": frp,
+                "frp_mw": frp,
+                "daynight": fire.get("daynight"),
+                "limitations": (telemetry.get("firms") or {}).get("limitations"),
+                "is_verified": False,
+                "verification_status": "simulated_fire" if fire.get("is_simulated") else "satellite_thermal_anomaly",
                 "is_simulated": bool(fire.get("is_simulated", is_demo)),
-                "source": f"NASA FIRMS ({fire.get('satellite', 'VIIRS')})",
+                "source": (
+                    "EcoPulse Demo Simulator"
+                    if fire.get("is_simulated")
+                    else f"NASA FIRMS ({fire.get('satellite', 'NOAA-20')} {fire.get('instrument', 'VIIRS')}) — Thermal Anomaly Only"
+                ),
                 "last_updated": fire.get("detected_at") or to_iso_utc(utc_now()),
             }
         )
@@ -1064,10 +1551,14 @@ async def get_risk_map(
             "waste_burning": "waste_burning_report",
             "stagnant_water": "water_stagnation_report",
             "flooding": "flood_report",
+            "excessive_heat": "heat_zone",
             "dust_pollution": "smoke_report",
             "industrial_pollution": "smoke_report",
             "other": "citizen_report",
         }
+        dist_km = haversine_km(target_lat, target_lon, rep.latitude, rep.longitude)
+        if not is_demo and dist_km > max(float(radius_km), 2.0):
+            continue
         status_label = (
             "Resolved Incident"
             if rep.verification_status == "resolved"
@@ -1111,12 +1602,120 @@ async def get_risk_map(
             }
         )
 
+    # 5. Location-scoped 6H Predictive Risk Comparison Marker (strictly scoped to queried point)
+    try:
+        pred_snap = generate_predictive_risk_assessment(
+            db=db,
+            telemetry=telemetry,
+            location_name=target_loc,
+            latitude=target_lat,
+            longitude=target_lon,
+            horizon_hours=6,
+            mode=mode,
+            scenario=chosen_scenario,
+            persist=False,
+        )
+        p_score = (pred_snap.get("predicted_risk") or {}).get("risk_score")
+        c_score = (pred_snap.get("current_risk") or {}).get("risk_score")
+        p_cat = (pred_snap.get("predicted_risk") or {}).get("risk_category") or "Unavailable"
+        if p_score is not None:
+            p_lvl = (
+                "CRITICAL"
+                if p_score >= 81
+                else ("HIGH" if p_score >= 61 else ("MODERATE" if p_score >= 21 else "LOW"))
+            )
+            markers.append(
+                {
+                    "id": "predictive-risk-6h",
+                    "marker_type": "predictive_risk",
+                    "layer_id": "predictive_risk",
+                    "observation_type": "simulated_demo" if is_demo else "model_prediction",
+                    "is_estimate": True,
+                    "location_name": target_loc,
+                    "latitude": round(target_lat - 0.0022, 5),
+                    "longitude": round(target_lon - 0.0022, 5),
+                    "hazard_category": "predictive_environmental_risk",
+                    "risk_level": p_lvl,
+                    "color": _risk_color(p_lvl),
+                    "title": f"{'[DEMO] ' if is_demo else ''}6H Predicted Risk: {p_score}/100 ({p_cat})",
+                    "description": (
+                        f"Point-scoped 6h outlook for {target_loc}: Current {'N/A' if c_score is None else c_score} -> "
+                        f"Predicted {p_score} ({pred_snap.get('risk_trend', 'stable')}). "
+                        f"Applies only to {target_loc} coordinates, not surrounding region."
+                    ),
+                    "current_risk_score": c_score,
+                    "predicted_risk_score": p_score,
+                    "predicted_category": p_cat,
+                    "risk_trend": pred_snap.get("risk_trend"),
+                    "horizon_hours": 6,
+                    "is_verified": False,
+                    "verification_status": "point_scoped_prediction",
+                    "is_simulated": is_demo,
+                    "source": (pred_snap.get("model_information") or {}).get("model_name", "EcoPulse Predictive Engine"),
+                    "last_updated": pred_snap.get("prediction_timestamp") or to_iso_utc(utc_now()),
+                }
+            )
+    except Exception:
+        pass
+
+    # 6. Location-Scoped Active Environmental Alerts (with severity color & proximity distance)
+    expire_outdated_alerts(db)
+    al_query = db.query(EnvironmentalAlert).filter(
+        EnvironmentalAlert.status.in_(("active", "acknowledged")),
+        EnvironmentalAlert.is_simulated.is_(is_demo),
+    )
+    if is_demo and chosen_scenario:
+        al_query = al_query.filter(EnvironmentalAlert.demo_scenario == chosen_scenario)
+    for idx_al, al in enumerate(
+        al_query.order_by(EnvironmentalAlert.detected_at.desc()).limit(25).all()
+    ):
+        a_lat = float(al.latitude) if al.latitude is not None else target_lat
+        a_lon = float(al.longitude) if al.longitude is not None else target_lon
+        dist_km = haversine_km(target_lat, target_lon, a_lat, a_lon)
+        if not is_demo and dist_km > max(float(radius_km), 2.0):
+            continue
+        # Slight visual jitter when multiple threshold alerts share queried centroid so pins remain clickable
+        jitter = 0.0011 * ((idx_al % 4) + 1) if (al.alert_type != "community_report") else 0.0
+        markers.append(
+            {
+                "id": f"alert-{al.id}",
+                "alert_id": al.id,
+                "marker_type": "environmental_alert",
+                "layer_id": "environmental_alert",
+                "observation_type": "simulated_demo" if al.is_simulated else ("modeled_forecast" if al.alert_type == "predictive_warning" else "modeled_analysis"),
+                "is_estimate": bool(al.is_uncertain),
+                "location_name": al.location_name,
+                "latitude": round(a_lat + jitter, 5),
+                "longitude": round(a_lon - jitter, 5),
+                "distance_km": round(dist_km, 2),
+                "hazard_category": al.category,
+                "alert_type": al.alert_type,
+                "risk_level": al.severity,
+                "color": _risk_color(al.severity),
+                "title": al.title,
+                "description": al.explanation,
+                "recommended_action": al.recommended_action,
+                "is_verified": not bool(al.is_uncertain),
+                "verification_status": al.verification_status,
+                "is_simulated": al.is_simulated,
+                "source": al.data_source or al.source_type,
+                "last_updated": to_iso_utc(al.detected_at),
+            }
+        )
+
     return {
         "mode": mode,
         "scenario": chosen_scenario,
         "time_window": time_window,
         "is_simulated": is_demo,
-        "center": {"latitude": target_lat, "longitude": target_lon, "location_name": target_loc},
+        "radius_km": float(radius_km),
+        "query_area": geo_area,
+        "center": {
+            "latitude": target_lat,
+            "longitude": target_lon,
+            "location_name": target_loc,
+            "radius_km": float(radius_km),
+        },
         "total_markers": len(markers),
         "markers": markers,
     }
@@ -1133,6 +1732,8 @@ def get_recommendations(
     chosen_scenario = (
         scenario if scenario in DEMO_SCENARIOS else get_active_demo_scenario()
     ) if is_demo else None
+    if is_demo and chosen_scenario:
+        ensure_demo_scenario_seeded(db, chosen_scenario, include_risk=True)
     query = db.query(Recommendation).filter(
         Recommendation.is_active.is_(True),
         Recommendation.is_simulated.is_(is_demo),
@@ -1168,7 +1769,7 @@ def get_demo_scenarios() -> Dict[str, Any]:
     }
 
 
-@router.post("/demo/scenario", dependencies=[Depends(enforce_write_rate_limit)])
+@router.post("/demo/scenario", dependencies=[Depends(enforce_read_rate_limit)])
 def switch_demo_scenario(
     payload: DemoScenarioSwitchRequest,
     db: Session = Depends(get_db),
@@ -1186,14 +1787,23 @@ def switch_demo_scenario(
     telemetry = build_demo_environmental_payload(payload.scenario, loc_name, lat, lon)
     summary = telemetry.get("summary") or {}
 
+    aqi = summary.get("aqi")
+    pm25 = summary.get("pm25")
+    pm10 = summary.get("pm10")
+    no2 = summary.get("no2")
+    so2 = summary.get("so2")
+    o3 = summary.get("o3")
     risk = evaluate_environmental_risk(
         db=db,
         location_name=loc_name,
         latitude=lat,
         longitude=lon,
-        aqi=summary.get("aqi"),
-        pm25=summary.get("pm25"),
-        pm10=summary.get("pm10"),
+        aqi=aqi,
+        pm25=pm25,
+        pm10=pm10,
+        no2=no2,
+        so2=so2,
+        o3=o3,
         temperature_c=summary.get("temperature_c"),
         humidity_pct=summary.get("humidity_pct"),
         wind_speed_kmh=summary.get("wind_speed_kmh"),
@@ -1235,13 +1845,29 @@ def get_system_settings_status() -> Dict[str, Any]:
         "database_backend": "postgresql" if "postgresql" in settings.database_url.lower() else "sqlite",
         "stale_data_threshold_minutes": settings.stale_data_threshold_minutes,
         "thresholds": {
+            "aqi_moderate_threshold": settings.aqi_moderate_threshold,
             "aqi_alert_threshold": settings.aqi_alert_threshold,
+            "aqi_standard": "US EPA AQI (0-500)",
+            "pm25_moderate_threshold": settings.pm25_moderate_threshold,
             "pm25_alert_threshold": settings.pm25_alert_threshold,
+            "pm10_moderate_threshold": settings.pm10_moderate_threshold,
             "pm10_alert_threshold": settings.pm10_alert_threshold,
+            "no2_alert_threshold": settings.no2_alert_threshold,
+            "so2_alert_threshold": settings.so2_alert_threshold,
+            "o3_alert_threshold": settings.o3_alert_threshold,
+            "heat_moderate_threshold_c": settings.heat_moderate_threshold_c,
             "heat_alert_threshold_c": settings.heat_alert_threshold_c,
             "rain_flood_threshold_mm": settings.rain_flood_threshold_mm,
+            "predictive_risk_alert_threshold": settings.predictive_risk_alert_threshold,
             "alert_cooldown_minutes": settings.alert_cooldown_minutes,
             "alert_expiry_hours": settings.alert_expiry_hours,
+        },
+        "background_monitor": get_background_monitor_status(),
+        "notifications": {
+            "email_configured": bool(
+                settings.smtp_host and settings.smtp_from_email and settings.smtp_to_email
+            ),
+            "web_push_vapid_configured": settings.vapid_configured,
         },
         "providers": {
             "open_meteo": {"configured": True, "requires_key": False},
@@ -1251,6 +1877,12 @@ def get_system_settings_status() -> Dict[str, Any]:
                 "configured": is_nasa_firms_configured(),
                 "requires_key": True,
                 "source": settings.nasa_firms_source,
+            },
+            "travel_routing": {
+                "configured": True,
+                "provider": "Google Routes API v2" if settings.google_routes_api_key else "OpenStreetMap OSRM",
+                "google_routes_configured": bool(settings.google_routes_api_key),
+                "public_transport_supported": bool(settings.google_routes_api_key),
             },
             "ai_assistant_llm": {
                 "configured": bool(settings.gemini_api_key or settings.openai_api_key),

@@ -1,0 +1,27 @@
+{
+  "id": "/?source=pwa",
+  "name": "GreenPulse AI",
+  "short_name": "GreenPulse",
+  "description": "AI-Powered Environmental Risk Intelligence & Proactive Early-Warning Platform",
+  "start_url": "/?source=pwa",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#071512",
+  "theme_color": "#071512",
+  "categories": ["weather", "utilities", "health"],
+  "icons": [
+    {
+      "src": "/icons/icon-any.svg",
+      "sizes": "any 192x192 512x512",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable.svg",
+      "sizes": "any 192x192 512x512",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}

@@ -30,7 +30,7 @@ services:
       - key: DEFAULT_LONGITUDE
         value: "77.5946"
       - key: NASA_FIRMS_SOURCE
-        value: VIIRS_SNPP_NRT
+        value: VIIRS_NOAA20_NRT
       - key: CORS_ORIGIN_REGEX
         value: "^https://[a-zA-Z0-9-]+\\.onrender\\.com$"
       - key: NASA_FIRMS_MAP_KEY
@@ -38,6 +38,8 @@ services:
       - key: OPENAQ_API_KEY
         sync: false
       - key: DATA_GOV_IN_API_KEY
+        sync: false
+      - key: GOOGLE_ROUTES_API_KEY
         sync: false
       - key: GEMINI_API_KEY
         sync: false

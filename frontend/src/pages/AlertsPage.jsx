@@ -1,12 +1,16 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bell,
   CheckCircle2,
   Clock,
+  Eye,
   Filter,
+  Info,
   MapPin,
   Plus,
+  Radio,
+  RefreshCw,
   ShieldCheck,
   X,
 } from "lucide-react";
@@ -19,7 +23,29 @@ import {
   SectionCard,
   StatCard,
 } from "../components/StatusViews";
-import { formatCategoryLabel, formatTimestamp } from "../utils/formatters";
+import {
+  formatAlertType,
+  formatCategoryLabel,
+  formatTimestamp,
+} from "../utils/formatters";
+
+const SEVERITY_FILTERS = [
+  { id: "all", label: "All Severities" },
+  { id: "CRITICAL", label: "Critical" },
+  { id: "HIGH", label: "High" },
+  { id: "MODERATE", label: "Moderate" },
+  { id: "LOW", label: "Low" },
+];
+
+const DOMAIN_FILTERS = [
+  { id: "all", label: "All Categories", param: {} },
+  { id: "air_pollution", label: "Air Pollution", param: { category: "air_pollution" } },
+  { id: "heat_stress", label: "Heat Stress", param: { category: "heat_stress" } },
+  { id: "anomaly", label: "AI Anomalies", param: { alert_type: "ai_anomaly" } },
+  { id: "fire_thermal", label: "Fire / Thermal", param: { category: "fire_thermal" } },
+  { id: "community_reports", label: "Community Reports", param: { alert_type: "community_report" } },
+  { id: "predictive_warning", label: "Predictive Warnings", param: { alert_type: "predictive_warning" } },
+];
 
 export default function AlertsPage({
   location,
@@ -27,19 +53,29 @@ export default function AlertsPage({
   scenario,
   refreshKey,
   showUncertainAlerts = true,
+  initialSelectedAlert = null,
+  onClearInitialAlert,
+  onNavigate,
   onAlertsChanged,
   notify,
 }) {
   const [alerts, setAlerts] = useState([]);
+  const [summaryData, setSummaryData] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [evaluating, setEvaluating] = useState(false);
   const [error, setError] = useState(null);
   const [statusFilter, setStatusFilter] = useState("all");
   const [severityFilter, setSeverityFilter] = useState("all");
+  const [domainFilter, setDomainFilter] = useState("all");
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [selectedAlert, setSelectedAlert] = useState(initialSelectedAlert);
   const [showCreateModal, setShowCreateModal] = useState(false);
+
+  const alertsAbortRef = useRef(null);
 
   const [newAlert, setNewAlert] = useState({
     title: "",
-    location_name: location.name,
+    location_name: location.displayName || location.name,
     severity: "HIGH",
     category: "air_quality_spike",
     explanation: "",
@@ -47,48 +83,149 @@ export default function AlertsPage({
   });
 
   useEffect(() => {
-    setNewAlert((prev) => ({ ...prev, location_name: location.name }));
-  }, [location.name]);
+    setNewAlert((prev) => ({
+      ...prev,
+      location_name: location.displayName || location.name,
+    }));
+  }, [location.displayName, location.name]);
 
-  const loadAlerts = async () => {
-    setLoading(true);
-    setError(null);
+  useEffect(() => {
+    if (initialSelectedAlert) {
+      setSelectedAlert(initialSelectedAlert);
+    }
+  }, [initialSelectedAlert]);
+
+  const activeDomainCfg = useMemo(
+    () => DOMAIN_FILTERS.find((d) => d.id === domainFilter) || DOMAIN_FILTERS[0],
+    [domainFilter]
+  );
+
+  const loadAlerts = useCallback(
+    async (silent = false) => {
+      if (alertsAbortRef.current) alertsAbortRef.current.abort();
+      const controller = new AbortController();
+      alertsAbortRef.current = controller;
+      if (!silent) setLoading(true);
+      setError(null);
+
+      try {
+        const baseGeo = {
+          latitude: location.latitude,
+          longitude: location.longitude,
+          radius_km: Math.max(10, location.radiusKm || 10),
+          mode,
+          scenario: mode === "demo" ? scenario : undefined,
+        };
+        const [alertsRes, sumRes] = await Promise.all([
+          api.getAlerts(
+            {
+              ...baseGeo,
+              status: statusFilter,
+              severity: severityFilter,
+              ...(activeDomainCfg.param || {}),
+            },
+            { signal: controller.signal }
+          ),
+          api.getAlertsSummary(baseGeo, { signal: controller.signal }).catch(() => null),
+        ]);
+        if (controller.signal.aborted) return;
+        setAlerts(Array.isArray(alertsRes) ? alertsRes : alertsRes?.alerts || []);
+        if (sumRes) setSummaryData(sumRes);
+      } catch (err) {
+        if (err?.name === "AbortError" || controller.signal.aborted) return;
+        setError(err.message);
+      } finally {
+        if (!controller.signal.aborted && !silent) setLoading(false);
+      }
+    },
+    [
+      location.latitude,
+      location.longitude,
+      location.radiusKm,
+      mode,
+      scenario,
+      statusFilter,
+      severityFilter,
+      activeDomainCfg,
+    ]
+  );
+
+  useEffect(() => {
+    loadAlerts(false);
+    return () => alertsAbortRef.current?.abort();
+  }, [loadAlerts, refreshKey]);
+
+  // Automatic 30s polling while Notification Center is visible
+  useEffect(() => {
+    if (!autoRefresh) return undefined;
+    const timer = setInterval(() => {
+      loadAlerts(true);
+    }, 30000);
+    return () => clearInterval(timer);
+  }, [autoRefresh, loadAlerts]);
+
+  const visibleAlerts = useMemo(() => {
+    return showUncertainAlerts ? alerts : alerts.filter((a) => !a.is_uncertain);
+  }, [alerts, showUncertainAlerts]);
+
+  const summary = useMemo(() => {
+    if (summaryData) {
+      return {
+        active: summaryData.active_alerts ?? 0,
+        critical: summaryData.critical_alerts ?? 0,
+        high: summaryData.high_alerts ?? 0,
+        moderate: summaryData.moderate_alerts ?? 0,
+        resolved: (summaryData.resolved_alerts ?? 0) + (summaryData.expired_alerts ?? 0),
+      };
+    }
+    const activeItems = alerts.filter((a) => a.status === "active");
+    return {
+      active: activeItems.length,
+      critical: activeItems.filter((a) => a.severity === "CRITICAL").length,
+      high: activeItems.filter((a) => a.severity === "HIGH").length,
+      moderate: activeItems.filter((a) => a.severity === "MODERATE").length,
+      resolved: alerts.filter((a) => ["resolved", "expired"].includes(a.status)).length,
+    };
+  }, [summaryData, alerts]);
+
+  const handleEvaluateLocationNow = async () => {
+    setEvaluating(true);
     try {
-      const res = await api.getAlerts({
-        status: statusFilter,
-        severity: severityFilter,
+      const res = await api.evaluateAlerts({
+        latitude: location.latitude,
+        longitude: location.longitude,
+        location_name: location.displayName || location.name,
+        radius_km: location.radiusKm || 10,
+        horizon_hours: 6,
         mode,
         scenario: mode === "demo" ? scenario : undefined,
+        refresh: true,
       });
-      setAlerts(res);
+      await loadAlerts(true);
+      if (onAlertsChanged) onAlertsChanged();
+      if (notify) {
+        notify(
+          res?.skipped_stale
+            ? "Skipped alert triggers because telemetry feed is currently stale or unavailable."
+            : `Early-warning sweep completed (${res?.alerts_created || 0} new alert(s) issued).`
+        );
+      }
     } catch (err) {
-      setError(err.message);
+      if (notify) notify(err.message, "error");
     } finally {
-      setLoading(false);
+      setEvaluating(false);
     }
   };
 
-  useEffect(() => {
-    loadAlerts();
-  }, [statusFilter, severityFilter, mode, scenario, refreshKey]);
-
-  const summary = useMemo(() => {
-    return {
-      total: alerts.length,
-      active: alerts.filter((a) => a.status === "active").length,
-      urgent: alerts.filter((a) => ["HIGH", "CRITICAL"].includes(a.severity)).length,
-      resolved: alerts.filter((a) => a.status === "resolved").length,
-    };
-  }, [alerts]);
-
   const handleStatusChange = async (id, nextStatus) => {
     try {
-      await api.updateAlertStatus(id, nextStatus);
-      await loadAlerts();
+      const updated = await api.updateAlertStatus(id, nextStatus);
+      await loadAlerts(true);
+      if (selectedAlert?.id === id) setSelectedAlert(updated);
       if (onAlertsChanged) onAlertsChanged();
-      notify(`Alert marked as ${nextStatus}.`);
+      if (notify) notify(`Alert marked as ${nextStatus}.`);
     } catch (err) {
-      notify(err.message, "error");
+      if (notify) notify(err.message, "error");
     }
   };
 
@@ -99,10 +236,12 @@ export default function AlertsPage({
     const expl = newAlert.explanation.trim();
     const action = newAlert.recommended_action.trim();
     if (title.length < 5 || loc.length < 2 || expl.length < 10 || action.length < 10) {
-      notify(
-        "Please fill out all alert fields cleanly (title >= 5, explanation & action >= 10 chars).",
-        "error"
-      );
+      if (notify) {
+        notify(
+          "Please fill out all alert fields cleanly (title >= 5, explanation & action >= 10 chars).",
+          "error"
+        );
+      }
       return;
     }
     try {
@@ -115,6 +254,7 @@ export default function AlertsPage({
         latitude: location.latitude,
         longitude: location.longitude,
         source_type: "manual",
+        alert_type: "current_condition",
       });
       setShowCreateModal(false);
       setNewAlert({
@@ -125,11 +265,11 @@ export default function AlertsPage({
         explanation: "",
         recommended_action: "",
       });
-      await loadAlerts();
+      await loadAlerts(true);
       if (onAlertsChanged) onAlertsChanged();
-      notify("Early warning alert dispatched.");
+      if (notify) notify("Early warning alert dispatched and added to notifications.");
     } catch (err) {
-      notify(err.message, "error");
+      if (notify) notify(err.message, "error");
     }
   };
 
@@ -140,52 +280,115 @@ export default function AlertsPage({
     return "border-l-4 border-l-emerald-500";
   };
 
+  const detailIndicators = Object.entries(
+    selectedAlert?.metadata?.triggering_indicators || {}
+  ).filter(([, v]) => v !== null && v !== undefined && v !== "");
+
   return (
     <div className="space-y-6 animate-fade-in">
-      {/* Alert Summary Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* A. 5 ALERT SUMMARY CARDS */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
         <StatCard
-          label="Matching Alerts"
-          value={summary.total}
-          sublabel="Current filter scope"
-          icon={Bell}
-          accent="cyan"
-        />
-        <StatCard
-          label="Active Warnings"
+          label="Active Alerts"
           value={summary.active}
-          sublabel="Requiring attention"
-          icon={AlertTriangle}
-          accent={summary.active > 0 ? "red" : "emerald"}
+          sublabel="Ongoing warnings"
+          icon={Bell}
+          accent={summary.active > 0 ? "cyan" : "emerald"}
         />
         <StatCard
-          label="High / Critical"
-          value={summary.urgent}
-          sublabel="Severe thresholds"
+          label="Critical (Red)"
+          value={summary.critical}
+          sublabel="Immediate caution"
           icon={AlertTriangle}
-          accent={summary.urgent > 0 ? "amber" : "emerald"}
+          accent={summary.critical > 0 ? "red" : "emerald"}
         />
         <StatCard
-          label="Resolved"
+          label="High (Orange)"
+          value={summary.high}
+          sublabel="Significant risk"
+          icon={AlertTriangle}
+          accent={summary.high > 0 ? "amber" : "emerald"}
+        />
+        <StatCard
+          label="Moderate (Yellow)"
+          value={summary.moderate}
+          sublabel="Rising risk / monitor"
+          icon={Info}
+          accent={summary.moderate > 0 ? "amber" : "emerald"}
+        />
+        <StatCard
+          label="Resolved / Expired"
           value={summary.resolved}
-          sublabel="Closed incidents"
+          sublabel="Historical log"
           icon={ShieldCheck}
           accent="emerald"
         />
       </div>
 
+      {/* B & C. LIVE ALERT FEED + COMPREHENSIVE FILTERS */}
       <SectionCard
-        title="Early Warning Notifications & Alert History"
+        title="Smart Environmental Notification Center"
         icon={Bell}
-        subtitle="Automated threshold warnings, AI anomaly alerts, and verified hazard escalations"
+        subtitle={`Real-time threshold, AI anomaly, predictive (+1H–24H), FIRMS thermal & community hazard alerts for ${location.displayName || location.name}`}
         action={
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setAutoRefresh((v) => !v)}
+              className={`liquid-glass-pill inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold transition ${
+                autoRefresh ? "text-[#18C995]" : "text-[#91AAA0]"
+              }`}
+            >
+              <Radio className={`h-3.5 w-3.5 ${autoRefresh ? "animate-pulse" : ""}`} />
+              <span>{autoRefresh ? "Auto-Feed 30s" : "Polling Paused"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleEvaluateLocationNow}
+              disabled={evaluating}
+              className="liquid-glass-pill inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#36BFC4] disabled:opacity-55"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${evaluating ? "animate-spin" : ""}`} />
+              <span>{evaluating ? "Scanning..." : "Scan Alerts"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowCreateModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#18C995] to-[#36BFC4] px-3.5 py-1.5 text-xs font-bold text-[#071512] shadow-sm hover:brightness-110"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Dispatch Alert
+            </button>
+          </div>
+        }
+      >
+        {/* Filter Controls */}
+        <div className="mb-5 space-y-3 border-b border-emerald-500/15 pb-4">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {SEVERITY_FILTERS.map((sf) => (
+                <button
+                  key={sf.id}
+                  type="button"
+                  onClick={() => setSeverityFilter(sf.id)}
+                  className={`rounded-full border px-3 py-1 text-[11px] font-semibold transition ${
+                    severityFilter === sf.id
+                      ? "border-[#18C995] bg-[#18C995]/15 text-[#18C995]"
+                      : "border-emerald-500/15 text-[#91AAA0] hover:text-[#E8F5EF]"
+                  }`}
+                >
+                  {sf.label}
+                </button>
+              ))}
+            </div>
+
             <div className="flex items-center gap-1.5 rounded-xl border border-emerald-400/20 bg-forest-950 px-2.5 py-1.5 text-xs">
-              <Filter className="h-3.5 w-3.5 text-cyan-300" />
+              <Filter className="h-3.5 w-3.5 text-[#36BFC4]" />
               <select
+                aria-label="Filter alerts by status"
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value)}
-                className="bg-transparent text-emerald-100 focus:outline-none"
+                className="bg-transparent text-[#E8F5EF] focus:outline-none"
               >
                 <option value="all" className="bg-forest-900">All Statuses</option>
                 <option value="active" className="bg-forest-900">Active</option>
@@ -194,152 +397,323 @@ export default function AlertsPage({
                 <option value="expired" className="bg-forest-900">Expired</option>
               </select>
             </div>
-            <select
-              value={severityFilter}
-              onChange={(e) => setSeverityFilter(e.target.value)}
-              className="rounded-xl border border-emerald-400/20 bg-forest-950 px-3 py-1.5 text-xs text-emerald-100 focus:outline-none"
-            >
-              <option value="all" className="bg-forest-900">All Severities</option>
-              <option value="CRITICAL" className="bg-forest-900">Critical</option>
-              <option value="HIGH" className="bg-forest-900">High</option>
-              <option value="MODERATE" className="bg-forest-900">Moderate</option>
-              <option value="LOW" className="bg-forest-900">Low</option>
-            </select>
-            <button
-              type="button"
-              onClick={() => setShowCreateModal(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 px-3.5 py-1.5 text-xs font-bold text-forest-950 shadow-sm hover:brightness-110"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Dispatch Alert
-            </button>
           </div>
-        }
-      >
-        {loading ? (
-          <LoadingState message="Loading early warning alert history..." />
-        ) : error ? (
-          <ErrorState title="Could not fetch alerts" message={error} onRetry={loadAlerts} />
-        ) : alerts.length === 0 ? (
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {DOMAIN_FILTERS.map((df) => (
+              <button
+                key={df.id}
+                type="button"
+                onClick={() => setDomainFilter(df.id)}
+                className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                  domainFilter === df.id
+                    ? "border-[#36BFC4] bg-[#36BFC4]/15 text-[#36BFC4]"
+                    : "border-emerald-500/15 text-[#91AAA0] hover:text-[#E8F5EF]"
+                }`}
+              >
+                {df.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {loading && visibleAlerts.length === 0 ? (
+          <LoadingState message="Loading early warning alert feed..." />
+        ) : error && visibleAlerts.length === 0 ? (
+          <ErrorState title="Could not fetch alerts" message={error} onRetry={() => loadAlerts(false)} />
+        ) : visibleAlerts.length === 0 ? (
           <EmptyState
             icon={Bell}
-            title="No environmental alerts match the current filter"
-            description="Alerts are automatically triggered when risk score crosses HIGH/CRITICAL or anomalies are verified."
+            title="No environmental alerts match the selected filters"
+            description="Alerts are generated automatically when monitored AQI/pollutant/heat thresholds, AI anomalies, predictive surges, FIRMS anomalies, or local hazard reports cross risk rules."
           />
         ) : (
           <div className="space-y-3.5">
-            {(showUncertainAlerts
-              ? alerts
-              : alerts.filter((a) => !a.is_uncertain)
-            ).map((alert) => (
-              <div
-                key={alert.id}
-                className={`rounded-2xl border border-emerald-400/15 bg-forest-950/80 p-4 sm:p-5 transition hover:border-emerald-400/35 ${severityBorderClass(
-                  alert.severity
-                )}`}
-              >
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="space-y-1.5">
+            {visibleAlerts.map((alert) => {
+              const typeMeta = formatAlertType(alert.alert_type);
+              return (
+                <div
+                  key={alert.id}
+                  className={`liquid-glass-subcard rounded-2xl border border-emerald-400/15 p-4 sm:p-5 transition hover:border-emerald-400/35 ${severityBorderClass(
+                    alert.severity
+                  )}`}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1.5 flex-1 min-w-[220px]">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <RiskBadge level={alert.severity} />
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${typeMeta.badgeClass}`}
+                        >
+                          {typeMeta.label}
+                        </span>
+                        <span
+                          className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase ${
+                            alert.status === "active"
+                              ? "border-red-400/35 bg-red-500/15 text-red-200"
+                              : alert.status === "acknowledged"
+                              ? "border-amber-400/35 bg-amber-500/15 text-amber-200"
+                              : "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
+                          }`}
+                        >
+                          {alert.status}
+                        </span>
+                        <span className="rounded-md border border-emerald-500/15 bg-forest-900 px-2 py-0.5 text-[10px] font-medium text-[#36BFC4]">
+                          {formatCategoryLabel(alert.category)}
+                        </span>
+                        {alert.is_simulated && (
+                          <span className="rounded-md bg-amber-500/15 border border-amber-400/30 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                            Simulated
+                          </span>
+                        )}
+                        {alert.is_uncertain && (
+                          <span className="rounded-md bg-orange-500/15 border border-orange-400/35 px-2 py-0.5 text-[10px] font-semibold text-orange-200">
+                            Uncertain / Preliminary
+                          </span>
+                        )}
+                      </div>
+                      <h3 className="text-sm font-bold text-[#E8F5EF]">{alert.title}</h3>
+                    </div>
+
                     <div className="flex flex-wrap items-center gap-2">
-                      <RiskBadge level={alert.severity} />
-                      <span
-                        className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase ${
-                          alert.status === "active"
-                            ? "border-red-400/35 bg-red-500/15 text-red-200"
-                            : alert.status === "acknowledged"
-                            ? "border-amber-400/35 bg-amber-500/15 text-amber-200"
-                            : "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
-                        }`}
+                      <button
+                        type="button"
+                        onClick={() => setSelectedAlert(alert)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#36BFC4]/40 bg-[#36BFC4]/15 px-3 py-1.5 text-xs font-semibold text-[#36BFC4] transition hover:bg-[#36BFC4]/25"
                       >
-                        {alert.status}
-                      </span>
-                      <span className="rounded-md border border-emerald-500/15 bg-forest-900 px-2 py-0.5 text-[10px] font-medium text-cyan-300">
-                        {formatCategoryLabel(alert.category)}
-                      </span>
-                      {alert.verification_status && (
-                        <span className="rounded-md border border-sky-400/25 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-200">
-                          {alert.verification_status.replace(/_/g, " ")}
-                        </span>
+                        <Eye className="h-3.5 w-3.5" />
+                        View Details
+                      </button>
+                      {alert.status === "active" && (
+                        <button
+                          type="button"
+                          onClick={() => handleStatusChange(alert.id, "acknowledged")}
+                          className="rounded-lg border border-[#F4B942]/40 bg-[#F4B942]/15 px-3 py-1.5 text-xs font-semibold text-[#F4B942] transition hover:bg-[#F4B942]/25"
+                        >
+                          Acknowledge
+                        </button>
                       )}
-                      {alert.is_simulated && (
-                        <span className="rounded-md bg-amber-500/15 border border-amber-400/30 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
-                          Simulated
-                        </span>
-                      )}
-                      {alert.is_uncertain && (
-                        <span className="rounded-md bg-orange-500/15 border border-orange-400/35 px-2 py-0.5 text-[10px] font-semibold text-orange-200">
-                          Uncertain Data
-                        </span>
+                      {alert.status !== "resolved" && (
+                        <button
+                          type="button"
+                          onClick={() => handleStatusChange(alert.id, "resolved")}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#18C995]/40 bg-[#18C995]/15 px-3 py-1.5 text-xs font-semibold text-[#18C995] transition hover:bg-[#18C995]/25"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          Resolve
+                        </button>
                       )}
                     </div>
-                    <h3 className="text-sm font-bold text-white">{alert.title}</h3>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    {alert.status === "active" && (
-                      <button
-                        type="button"
-                        onClick={() => handleStatusChange(alert.id, "acknowledged")}
-                        className="rounded-lg border border-amber-400/35 bg-amber-500/15 px-3 py-1.5 text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/25"
-                      >
-                        Acknowledge
-                      </button>
-                    )}
-                    {alert.status !== "resolved" && (
-                      <button
-                        type="button"
-                        onClick={() => handleStatusChange(alert.id, "resolved")}
-                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/35 bg-emerald-500/15 px-3 py-1.5 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/25"
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        Resolve
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="mt-2.5 flex flex-wrap items-center gap-4 text-[11px] text-emerald-200/65">
-                  <span className="inline-flex items-center gap-1">
-                    <MapPin className="h-3.5 w-3.5 text-cyan-300" />
-                    {alert.location_name}
-                  </span>
-                  <span className="inline-flex items-center gap-1 font-mono">
-                    <Clock className="h-3.5 w-3.5 text-emerald-400" />
-                    {formatTimestamp(alert.detected_at)}
-                  </span>
-                  <span className="capitalize">Source: {alert.source_type.replace(/_/g, " ")}</span>
-                  {alert.expires_at && (
-                    <span className="font-mono text-emerald-200/55">
-                      Expires: {formatTimestamp(alert.expires_at)}
+                  <div className="mt-2.5 flex flex-wrap items-center gap-4 text-xs text-[#91AAA0]">
+                    <span className="inline-flex items-center gap-1">
+                      <MapPin className="h-3.5 w-3.5 text-[#36BFC4]" />
+                      {alert.location_name}
+                      {alert.distance_km !== null && alert.distance_km !== undefined
+                        ? ` (${alert.distance_km} km away)`
+                        : ""}
                     </span>
+                    <span className="inline-flex items-center gap-1 font-mono">
+                      <Clock className="h-3.5 w-3.5 text-[#18C995]" />
+                      {formatTimestamp(alert.detected_at)}
+                    </span>
+                    {alert.risk_score !== null && alert.risk_score !== undefined && (
+                      <span className="font-mono text-[#36BFC4]">
+                        Risk: {alert.risk_score}/100
+                      </span>
+                    )}
+                    <span className="text-[11px]">
+                      Source: {alert.data_source || alert.source_type.replace(/_/g, " ")}
+                    </span>
+                  </div>
+
+                  <p className="mt-3 text-xs sm:text-[13px] text-[#E8F5EF] leading-relaxed">
+                    {alert.explanation}
+                  </p>
+
+                  {alert.is_uncertain && alert.uncertainty_reason && (
+                    <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-[#F4B942]/35 bg-[#F4B942]/10 px-3 py-2 text-xs text-[#F4B942]">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                      <span>
+                        <strong className="font-semibold">Uncertainty Caveat: </strong>
+                        {alert.uncertainty_reason}
+                      </span>
+                    </div>
                   )}
-                </div>
 
-                <p className="mt-3 text-xs text-emerald-100/85 leading-relaxed">
-                  {alert.explanation}
-                </p>
-                {alert.is_uncertain && alert.uncertainty_reason && (
-                  <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
-                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-300 mt-0.5" />
-                    <span>
-                      <strong className="font-semibold">Uncertainty Caveat: </strong>
-                      {alert.uncertainty_reason}
-                    </span>
+                  <div className="mt-3 rounded-xl border border-emerald-500/15 bg-[#0B1B17] px-3.5 py-2.5 text-xs text-[#E8F5EF]">
+                    <strong className="font-semibold text-[#18C995]">Recommended Action: </strong>
+                    {alert.recommended_action}
                   </div>
-                )}
-                <div className="mt-3 rounded-xl border border-emerald-500/15 bg-forest-900/75 px-3.5 py-2.5 text-[11px] text-cyan-200">
-                  <strong className="font-semibold text-emerald-200">Preventive Action: </strong>
-                  {alert.recommended_action}
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </SectionCard>
 
+      {/* D. ALERT DETAILS INSPECTOR MODAL */}
+      {selectedAlert && (
+        <div className="fixed inset-0 z-[75] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+          <div className="liquid-glass-card w-full max-w-2xl rounded-2xl border border-emerald-400/30 p-5 sm:p-6 shadow-2xl max-h-[90vh] overflow-y-auto space-y-4 animate-fade-in">
+            <div className="flex items-start justify-between gap-3 border-b border-emerald-500/15 pb-3">
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <RiskBadge level={selectedAlert.severity} />
+                  <span
+                    className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${
+                      formatAlertType(selectedAlert.alert_type).badgeClass
+                    }`}
+                  >
+                    {formatAlertType(selectedAlert.alert_type).label}
+                  </span>
+                  <span className="rounded-md border border-emerald-500/20 px-2 py-0.5 text-[10px] uppercase text-[#91AAA0]">
+                    Verification: {String(selectedAlert.verification_status || "unverified").replace(/_/g, " ")}
+                  </span>
+                </div>
+                <h3 className="text-base font-bold text-[#E8F5EF]">{selectedAlert.title}</h3>
+              </div>
+              <button
+                type="button"
+                aria-label="Close alert details"
+                onClick={() => {
+                  setSelectedAlert(null);
+                  if (onClearInitialAlert) onClearInitialAlert();
+                }}
+                className="rounded-lg p-1.5 text-[#91AAA0] hover:text-[#E8F5EF]"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+              <div className="liquid-glass-subcard rounded-xl p-3">
+                <div className="text-[10px] uppercase text-[#91AAA0]">Location & Distance</div>
+                <div className="mt-1 font-semibold text-[#E8F5EF]">
+                  {selectedAlert.location_name}
+                </div>
+                <div className="font-mono text-[10px] text-[#36BFC4]">
+                  {selectedAlert.latitude != null && selectedAlert.longitude != null
+                    ? `${Number(selectedAlert.latitude).toFixed(4)}, ${Number(selectedAlert.longitude).toFixed(4)}`
+                    : "Regional"}
+                  {selectedAlert.distance_km != null ? ` (${selectedAlert.distance_km} km)` : ""}
+                </div>
+              </div>
+              <div className="liquid-glass-subcard rounded-xl p-3">
+                <div className="text-[10px] uppercase text-[#91AAA0]">Risk Score</div>
+                <div className="mt-1 font-mono text-lg font-extrabold text-[#36BFC4]">
+                  {selectedAlert.risk_score != null ? `${selectedAlert.risk_score} / 100` : "Rule Trigger"}
+                </div>
+                <div className="text-[10px] text-[#91AAA0]">
+                  {selectedAlert.metadata?.aqi_standard || "Threshold / Heuristic"}
+                </div>
+              </div>
+              <div className="liquid-glass-subcard rounded-xl p-3">
+                <div className="text-[10px] uppercase text-[#91AAA0]">Detection & Review</div>
+                <div className="mt-1 font-mono text-[11px] text-[#E8F5EF]">
+                  {formatTimestamp(selectedAlert.detected_at)}
+                </div>
+                <div className="font-mono text-[10px] text-[#91AAA0]">
+                  Expires: {selectedAlert.expires_at ? formatTimestamp(selectedAlert.expires_at) : "—"}
+                </div>
+              </div>
+              <div className="liquid-glass-subcard rounded-xl p-3">
+                <div className="text-[10px] uppercase text-[#91AAA0]">Data Source</div>
+                <div className="mt-1 font-semibold text-[#18C995]">
+                  {selectedAlert.data_source || selectedAlert.source_type}
+                </div>
+                {selectedAlert.metadata?.horizon_hours && (
+                  <div className="font-mono text-[10px] text-[#36BFC4]">
+                    Horizon: +{selectedAlert.metadata.horizon_hours}H
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="liquid-glass-subcard rounded-xl p-4 space-y-2 text-xs">
+              <div className="font-bold uppercase tracking-wider text-[#91AAA0] text-[10px]">
+                Full Environmental Explanation
+              </div>
+              <p className="text-[13px] text-[#E8F5EF] leading-relaxed">
+                {selectedAlert.explanation}
+              </p>
+              {selectedAlert.metadata?.prediction_timestamp && (
+                <div className="font-mono text-[11px] text-[#36BFC4] pt-1">
+                  Prediction generated: {formatTimestamp(selectedAlert.metadata.prediction_timestamp)} •
+                  Data quality: {String(selectedAlert.metadata.data_quality || "modeled").replace(/_/g, " ")}
+                </div>
+              )}
+            </div>
+
+            {detailIndicators.length > 0 && (
+              <div className="liquid-glass-subcard rounded-xl p-4 space-y-2 text-xs">
+                <div className="font-bold uppercase tracking-wider text-[#91AAA0] text-[10px]">
+                  Triggering Environmental Readings
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {detailIndicators.map(([k, val]) => (
+                    <div key={k} className="rounded-lg border border-emerald-500/15 px-3 py-2">
+                      <div className="text-[10px] uppercase text-[#91AAA0]">
+                        {k.replace(/_/g, " ")}
+                      </div>
+                      <div className="font-mono font-bold text-[#E8F5EF]">
+                        {Array.isArray(val) ? val.join(", ") : String(val)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="rounded-xl border border-emerald-500/20 bg-[#0B1B17] p-3.5 text-xs text-[#E8F5EF]">
+              <strong className="font-semibold text-[#18C995]">Recommended Preventive Action: </strong>
+              {selectedAlert.recommended_action}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-emerald-500/15">
+              {onNavigate && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedAlert(null);
+                    if (onClearInitialAlert) onClearInitialAlert();
+                    onNavigate("map");
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#36BFC4]/40 bg-[#36BFC4]/15 px-3.5 py-2 text-xs font-semibold text-[#36BFC4] hover:bg-[#36BFC4]/25"
+                >
+                  <MapPin className="h-3.5 w-3.5" />
+                  Inspect Alert on Risk Map
+                </button>
+              )}
+              <div className="flex items-center gap-2 ml-auto">
+                {selectedAlert.status === "active" && (
+                  <button
+                    type="button"
+                    onClick={() => handleStatusChange(selectedAlert.id, "acknowledged")}
+                    className="rounded-xl border border-[#F4B942]/40 bg-[#F4B942]/15 px-3.5 py-2 text-xs font-semibold text-[#F4B942]"
+                  >
+                    Acknowledge
+                  </button>
+                )}
+                {selectedAlert.status !== "resolved" && (
+                  <button
+                    type="button"
+                    onClick={() => handleStatusChange(selectedAlert.id, "resolved")}
+                    className="rounded-xl bg-[#18C995] px-4 py-2 text-xs font-bold text-[#071512]"
+                  >
+                    Resolve Alert
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Manual Alert Modal */}
       {showCreateModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+        <div className="fixed inset-0 z-[75] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
           <div className="w-full max-w-lg rounded-2xl border border-emerald-400/30 bg-forest-900 p-6 shadow-2xl animate-slide-up">
             <div className="flex items-center justify-between pb-3 border-b border-emerald-500/20">
               <h3 className="text-base font-bold text-white">Dispatch Early Warning Alert</h3>

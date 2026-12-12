@@ -46,9 +46,10 @@ export default function AssistantPage({ location, mode, scenario, notify }) {
     try {
       const res = await api.askAssistant({
         question: clean,
-        location_name: location.name,
+        location_name: location.displayName || location.name,
         latitude: location.latitude,
         longitude: location.longitude,
+        radius_km: location.radiusKm || 10,
         mode,
         scenario: mode === "demo" ? scenario : undefined,
       });
@@ -85,7 +86,7 @@ export default function AssistantPage({ location, mode, scenario, notify }) {
       <SectionCard
         title="EcoPulse Environmental AI Assistant"
         icon={Bot}
-        subtitle={`Grounded strictly in telemetry & SQLite records for ${location.name} (${location.latitude.toFixed(3)}, ${location.longitude.toFixed(3)}) • Never fabricates readings or treats unverified reports as confirmed`}
+        subtitle={`Grounded strictly in telemetry & SQLite records for ${location.displayName || location.name} (${location.latitude.toFixed(3)}, ${location.longitude.toFixed(3)} • ${location.radiusKm || 10} km) • Never fabricates readings or treats unverified reports as confirmed`}
         action={
           <span
             className={`rounded-full border px-2.5 py-1 text-[10px] font-bold uppercase ${

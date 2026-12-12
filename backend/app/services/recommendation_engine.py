@@ -73,8 +73,9 @@ def generate_recommendations(
         )
 
     # 2. Extreme Heat guidance
+    cat_set = set(hazard_categories)
     effective_temp = max(temperature_c, apparent_temp_c)
-    if effective_temp >= 38.0:
+    if effective_temp >= 38.0 or "excessive_heat" in cat_set:
         recs.append(
             {
                 "target_audience": "community",
@@ -120,7 +121,6 @@ def generate_recommendations(
         )
 
     # 3. Fire & Smoke guidance
-    cat_set = set(hazard_categories)
     if firms_fire_count > 0 or "waste_burning" in cat_set or "smoke" in cat_set:
         recs.append(
             {
