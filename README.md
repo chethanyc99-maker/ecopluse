@@ -399,6 +399,42 @@ This writes `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`, and `PUSH_
 | `GET` | `/api/travel/nearby-stations` | Physical OpenAQ v3 & CPCB stations near route with perpendicular route distances |
 | `GET` / `POST` | `/api/demo/scenarios`, `/api/demo/scenario` | Inspect and switch synthetic demo scenarios |
 | `GET` | `/api/recommendations` | Fetch advisory guidance across air, heat, fire/smoke, stagnation, and flood |
+| `GET` | `/api/auth/bootstrap-status` | Check non-secret setup posture (whether first admin exists & invite code status) |
+| `POST` | `/api/auth/bootstrap-admin` | Initialize first passworded Administrator once on fresh DB (returns 403 once created) |
+| `POST` | `/api/auth/register` / `/api/auth/login` | Register Citizen (or Authority with `AUTHORITY_INVITE_CODE`) and authenticate via HS256 JWT |
+| `GET` / `POST` | `/api/auth/me` / `/api/auth/logout` | Return authenticated user/permissions profile or revoke active JWT token server-side |
+| `GET` | `/api/authority/dashboard` | Role-protected command-center KPIs, activity log, AI warnings & team resolution performance |
+| `GET` | `/api/authority/incidents` & `/{id}` | Filterable complaint queue & full investigation dossier (photo URL, map, AI triage, timeline) |
+| `PUT` | `/api/authority/incidents/{id}/verify` | Authority verification (`verified`, `under_review`) or `rejected` (requires written reason) |
+| `PUT` | `/api/authority/incidents/{id}/status` | Advance 7-step lifecycle (`submitted` -> `under_review` -> `verified` -> `assigned` -> `in_progress` -> `resolved` -> `closed`) |
+| `POST` | `/api/authority/incidents/{id}/assign` & `/notes` | Dispatch Response Team with priority/instructions and record investigation/resolution notes |
+| `GET` / `POST` | `/api/authority/teams` & `PATCH /{id}` | Manage municipal environmental response units & live workloads |
+| `GET` | `/api/authority/map` & `/ai-intelligence` | Combined incident/FIRMS/station GIS map and transparent AI risk/anomaly intelligence |
+| `GET` / `POST` | `/api/authority/alerts` & `/{id}/action` | Authority alert triage (`acknowledge`, `assign_follow_up`, `mark_investigated`, `resolve`) |
+| `GET` | `/api/authority/analytics` & `/reports/export` | Database analytics (`by_category`, `by_severity`, `team_performance`) & real CSV / PDF exports |
+| `GET` / `POST` / `PATCH` | `/api/authority/users` & `/audit-logs` | Administrator-only user/permission management and operational/security audit trail |
+
+---
+
+## Authority Management Dashboard
+
+GreenPulse AI includes a role-protected **Authority Management Dashboard** (`backend/app/routers/auth.py`, `backend/app/routers/authority.py`, `backend/app/services/authority_service.py`, `backend/app/services/report_export.py`, `frontend/src/pages/AuthorityPortalPage.jsx`).
+
+### Security & Role-Based Access Control (RBAC)
+- **Three Roles**: `citizen`, `authority`, and `administrator`, backed by salted PBKDF2-HMAC-SHA256 password hashes (`hashlib.pbkdf2_hmac`), signed HS256 JWT tokens, server-side `RevokedToken` logout invalidation, and granular `AuthorityUser.permissions` enforcement (`verify_incidents`, `assign_teams`, `update_status`, `manage_alerts`, `manage_teams`, `export_reports`).
+- **No Hardcoded Credentials**: Fresh deployments expose a one-time **First-Time Administrator Setup** (`POST /api/auth/bootstrap-admin`) in the **Authority Portal** login panel; once created, additional Authority Officers and Administrators are provisioned strictly by an authenticated Administrator inside **Accounts & Audit** (or with an explicit `AUTHORITY_INVITE_CODE` env var).
+- **Backend Enforcement**: Citizens receive `HTTP 403` on all `/api/authority/*` endpoints; unauthenticated requests receive `HTTP 401`.
+
+### How to Test the Authority Portal
+1. Start the backend (`cd backend && uvicorn app.main:app --reload --port 8000`) and frontend (`cd frontend && npm.cmd run dev`).
+2. Open **Authority Portal** from the top command bar (or mobile drawer):
+   - On a fresh database, use **First-Time Admin Setup** to create your Administrator credentials (zero default passwords).
+   - Sign out or register a **Citizen** account to verify the `403 Authorization Required` guard blocks Authority access, then sign back in as **Administrator** / **Authority**.
+3. Submit a Citizen Hazard Report (with an optional photo) on **Reports**, then open it inside **Authority Portal → Citizen Complaints → Open** to verify/reject (with written justification), assign a **Response Team**, update the 7-step lifecycle (`Submitted` -> `Under Review` -> `Verified` -> `Assigned` -> `In Progress` -> `Resolved` -> `Closed`), inspect the **Hotspot Map**, triage **AI & Smart Alerts**, and export real **CSV / PDF** reports from **Reports & Export**.
+4. Run automated backend tests:
+   ```powershell
+   pytest -v tests/test_authority_portal.py tests/test_api.py tests/test_smart_alerts.py
+   ```
 
 ---
 
